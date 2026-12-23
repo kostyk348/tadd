@@ -3,4 +3,8 @@
 *.ppm
 *.png
 !shots/*.png
+!assets/*.png
+!assets/*.svg
+!docs/*.png
+!docs/*.svg
 .DS_Store

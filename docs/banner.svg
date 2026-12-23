@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-label="tadd — terminal as an infinite canvas of sessions">
+  <defs>
+    <linearGradient id="b-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e10"/>
+      <stop offset="60%" stop-color="#0a0c0d"/>
+      <stop offset="100%" stop-color="#13160f"/>
+    </linearGradient>
+    <radialGradient id="b-glow" cx="30%" cy="55%" r="60%">
+      <stop offset="0%" stop-color="#ffb000" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#ffb000" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#ffb000" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="b-glow2" cx="86%" cy="30%" r="42%">
+      <stop offset="0%" stop-color="#ffb000" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#ffb000" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="b-dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.4" fill="#ffb000" fill-opacity="0.12"/>
+    </pattern>
+    <linearGradient id="b-frame" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#ffc233"/>
+      <stop offset="55%" stop-color="#ffb000"/>
+      <stop offset="100%" stop-color="#e08a00"/>
+    </linearGradient>
+    <linearGradient id="b-pane" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#12161a"/>
+      <stop offset="100%" stop-color="#0c0f11"/>
+    </linearGradient>
+    <pattern id="b-scan" width="6" height="6" patternUnits="userSpaceOnUse">
+      <rect width="6" height="3" fill="#000000" fill-opacity="0.22"/>
+    </pattern>
+    <pattern id="b-scan2" width="6" height="6" patternUnits="userSpaceOnUse" x="958" y="78">
+      <rect width="6" height="3" fill="#000000" fill-opacity="0.2"/>
+    </pattern>
+    <filter id="b-glowf" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="b-soft" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="b-mainClip"><rect x="88" y="122" width="336" height="262" rx="18"/></clipPath>
+    <clipPath id="b-heroClip"><rect x="930" y="64" width="300" height="212" rx="14"/></clipPath>
+  </defs>
+
+  <!-- backdrop -->
+  <rect width="1280" height="360" rx="26" fill="url(#b-bg)"/>
+  <rect width="1280" height="360" rx="26" fill="url(#b-dots)" opacity="0.9"/>
+  <rect width="1280" height="360" rx="26" fill="url(#b-glow)"/>
+  <rect width="1280" height="360" rx="26" fill="url(#b-glow2)"/>
+  <rect x="6" y="6" width="1268" height="348" rx="22" fill="none" stroke="#ffb000" stroke-opacity="0.18" stroke-width="2"/>
+
+  <!-- icon mark (same geometry as assets/icon.svg) -->
+  <g transform="translate(48,68) scale(0.44)">
+    <rect width="512" height="512" rx="104" fill="#0a0c0d"/>
+    <rect x="10" y="10" width="492" height="492" rx="96" fill="none" stroke="#ffb000" stroke-opacity="0.22" stroke-width="2"/>
+    <g opacity="0.85">
+      <rect x="330" y="56" width="138" height="92" rx="10" fill="#0c1012" fill-opacity="0.7" stroke="#ffb000" stroke-opacity="0.30" stroke-width="2.5"/>
+      <line x1="330" y1="82" x2="468" y2="82" stroke="#ffb000" stroke-opacity="0.22" stroke-width="2"/>
+      <rect x="344" y="64" width="26" height="8" rx="2" fill="#ffb000" fill-opacity="0.55"/>
+      <rect x="378" y="64" width="42" height="8" rx="2" fill="#ffb000" fill-opacity="0.25"/>
+      <rect x="348" y="96" width="66" height="7" rx="2" fill="#ffb000" fill-opacity="0.28"/>
+      <circle cx="450" cy="68" r="7" fill="#ff5a36" filter="url(#b-soft)"/>
+    </g>
+    <g opacity="0.8">
+      <rect x="54" y="390" width="142" height="70" rx="10" fill="#0c1012" fill-opacity="0.7" stroke="#ffb000" stroke-opacity="0.22" stroke-width="2.5"/>
+      <line x1="54" y1="412" x2="196" y2="412" stroke="#ffb000" stroke-opacity="0.16" stroke-width="2"/>
+      <rect x="68" y="422" width="54" height="7" rx="2" fill="#ffb000" fill-opacity="0.20"/>
+    </g>
+    <rect x="92" y="126" width="328" height="254" rx="14" fill="#050607" fill-opacity="0.65"/>
+    <g clip-path="url(#b-mainClip)">
+      <rect x="88" y="122" width="336" height="262" rx="18" fill="url(#b-pane)"/>
+      <rect x="88" y="122" width="336" height="42" fill="#161b1e"/>
+      <line x1="88" y1="164" x2="424" y2="164" stroke="#ffb000" stroke-opacity="0.45" stroke-width="2"/>
+      <rect x="108" y="137" width="30" height="11" rx="3" fill="#ffb000" fill-opacity="0.95"/>
+      <rect x="146" y="137" width="60" height="11" rx="3" fill="#ffb000" fill-opacity="0.45"/>
+      <rect x="214" y="137" width="34" height="11" rx="3" fill="#ffb000" fill-opacity="0.22"/>
+      <rect x="342" y="139" width="16" height="7" rx="2" fill="#ffb000" fill-opacity="0.8"/>
+      <rect x="362" y="139" width="10" height="7" rx="2" fill="#ffb000" fill-opacity="0.35"/>
+      <rect x="376" y="139" width="22" height="7" rx="2" fill="#ffb000" fill-opacity="0.6"/>
+      <polyline points="134,206 182,244 134,282" fill="none" stroke="#ffb000" stroke-width="20" stroke-linecap="square" stroke-linejoin="miter" filter="url(#b-soft)"/>
+      <rect x="212" y="204" width="46" height="80" rx="4" fill="#ffb000" filter="url(#b-glowf)"/>
+      <rect x="134" y="318" width="112" height="9" rx="3" fill="#ffb000" fill-opacity="0.55"/>
+      <rect x="258" y="318" width="52" height="9" rx="3" fill="#ffb000" fill-opacity="0.30"/>
+      <rect x="134" y="338" width="74" height="9" rx="3" fill="#ffb000" fill-opacity="0.28"/>
+      <rect x="220" y="338" width="120" height="9" rx="3" fill="#ffb000" fill-opacity="0.18"/>
+      <rect x="88" y="122" width="336" height="262" fill="url(#b-scan)"/>
+    </g>
+    <rect x="88" y="122" width="336" height="262" rx="18" fill="none" stroke="url(#b-frame)" stroke-width="5.5"/>
+    <g stroke="#ffd166" stroke-width="7" stroke-linecap="square" fill="none">
+      <path d="M88 164 V140 a18 18 0 0 1 18 -18 h30"/>
+      <path d="M424 164 V140 a18 18 0 0 0 -18 -18 h-30"/>
+      <path d="M88 342 v24 a18 18 0 0 0 18 18 h30"/>
+      <path d="M424 342 v24 a18 18 0 0 1 -18 18 h-30"/>
+    </g>
+  </g>
+
+  <!-- wordmark -->
+  <text x="300" y="176" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="128" font-weight="700" fill="#ffb000" filter="url(#b-glowf)" letter-spacing="-2">tadd</text>
+  <text x="304" y="222" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="25" fill="#e6dfcc">terminal as an infinite canvas of sessions</text>
+  <text x="304" y="254" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="17" fill="#9d9684">tmux-max sessions · scroll view &amp; search · recipes · undo close · MCP for AI agents</text>
+
+  <!-- meta chips -->
+  <g font-family="IBM Plex Mono, ui-monospace, monospace" font-size="14" fill="#ffb000">
+    <rect x="304" y="284" width="86" height="28" rx="6" fill="#ffb000" fill-opacity="0.10" stroke="#ffb000" stroke-opacity="0.45"/>
+    <text x="318" y="303">v0.3.0</text>
+    <rect x="400" y="284" width="112" height="28" rx="6" fill="#ffb000" fill-opacity="0.10" stroke="#ffb000" stroke-opacity="0.45"/>
+    <text x="414" y="303">189 tests</text>
+    <rect x="522" y="284" width="100" height="28" rx="6" fill="#ffb000" fill-opacity="0.10" stroke="#ffb000" stroke-opacity="0.45"/>
+    <text x="536" y="303">Rust · X11</text>
+    <rect x="632" y="284" width="64" height="28" rx="6" fill="#ffb000" fill-opacity="0.10" stroke="#ffb000" stroke-opacity="0.45"/>
+    <text x="648" y="303">MIT</text>
+  </g>
+
+  <!-- prompt ticker -->
+  <text x="52" y="332" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="16" fill="#b7b09c">$ tadd daemon · taddctl world · tadterm --theme rig</text>
+  <rect x="418" y="315" width="12" height="18" rx="2" fill="#ffb000" filter="url(#b-soft)"/>
+
+  <!-- floating pane sketch on the right (the canvas metaphor) -->
+  <g opacity="0.95">
+    <rect x="930" y="64" width="300" height="212" rx="14" fill="url(#b-pane)" stroke="url(#b-frame)" stroke-width="4"/>
+    <g clip-path="url(#b-heroClip)">
+      <rect x="930" y="64" width="300" height="34" fill="#161b1e"/>
+      <line x1="930" y1="98" x2="1230" y2="98" stroke="#ffb000" stroke-opacity="0.45" stroke-width="2"/>
+      <rect x="946" y="76" width="24" height="9" rx="2" fill="#ffb000" fill-opacity="0.9"/>
+      <rect x="978" y="76" width="52" height="9" rx="2" fill="#ffb000" fill-opacity="0.4"/>
+      <rect x="946" y="116" width="128" height="9" rx="3" fill="#ffb000" fill-opacity="0.5"/>
+      <rect x="1086" y="116" width="52" height="9" rx="3" fill="#ffb000" fill-opacity="0.25"/>
+      <rect x="946" y="136" width="86" height="9" rx="3" fill="#ffb000" fill-opacity="0.3"/>
+      <rect x="1044" y="136" width="140" height="9" rx="3" fill="#ffb000" fill-opacity="0.16"/>
+      <rect x="946" y="156" width="170" height="9" rx="3" fill="#ffb000" fill-opacity="0.22"/>
+      <rect x="946" y="176" width="60" height="9" rx="3" fill="#ffb000" fill-opacity="0.14"/>
+      <rect x="946" y="210" width="118" height="34" rx="6" fill="#ffb000" fill-opacity="0.10" stroke="#ffb000" stroke-opacity="0.4"/>
+      <rect x="958" y="222" width="10" height="10" rx="2" fill="#ffb000" fill-opacity="0.8"/>
+      <rect x="976" y="222" width="74" height="10" rx="3" fill="#ffb000" fill-opacity="0.45"/>
+      <rect x="930" y="64" width="300" height="212" fill="url(#b-scan2)"/>
+    </g>
+    <g stroke="#ffd166" stroke-width="5" stroke-linecap="square" fill="none">
+      <path d="M930 98 V80 a14 14 0 0 1 14 -14 h24"/>
+      <path d="M1230 98 V80 a14 14 0 0 0 -14 -14 h-24"/>
+      <path d="M930 242 v18 a14 14 0 0 0 14 14 h24"/>
+      <path d="M1230 242 v18 a14 14 0 0 1 -14 14 h-24"/>
+    </g>
+    <!-- minimap -->
+    <rect x="1128" y="248" width="116" height="82" rx="10" fill="#0b0e10" stroke="#ffb000" stroke-opacity="0.45" stroke-width="2"/>
+    <rect x="1142" y="262" width="38" height="24" rx="3" fill="#ffb000" fill-opacity="0.55"/>
+    <rect x="1186" y="262" width="28" height="20" rx="3" fill="#ffb000" fill-opacity="0.25"/>
+    <rect x="1142" y="294" width="28" height="20" rx="3" fill="#ffb000" fill-opacity="0.28"/>
+    <rect x="1180" y="290" width="46" height="28" rx="3" fill="none" stroke="#ffb000" stroke-opacity="0.75" stroke-width="2"/>
+    <text x="1036" y="318" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="14" fill="#ffb000" fill-opacity="0.7">CLUSTER · 2</text>
+  </g>
+</svg>

@@ -1,0 +1,224 @@
+<div align="center">
+
+<img src="docs/banner.svg" alt="tadd — терминал как бесконечный холст сессий" width="100%">
+
+# tadd
+
+**Демон-терминал и клиент-холст: панели живут на 2D-мире, сессии — как tmux на максималках, а AI-агенты управляют всем через MCP.**
+
+[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-189%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
+[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.3.0-orange)](CHANGELOG.md)
+[![license](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue)](LICENSE)
+[![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
+[![platform](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Linux%20%C2%B7%20X11-lightgrey)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA)
+[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2013%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-ffb000)](#-mcp-%D0%B4%D0%BB%D1%8F-ai-%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2)
+
+<br>
+
+[English](README.md) · **Русский**
+
+</div>
+
+---
+
+## Зачем tadd
+
+Обычный терминал даёт вкладки и прокрутку. `tadd` даёт **мир**:
+
+* **Бесконечный холст, а не вкладки.** Панели сохраняют натуральный размер сетки на бесконечном
+  2D-мире; экран — это камера. Пан, зум (непрерывный, чёткий текст на любом масштабе), кластеры,
+  закладки, fit-all. Ниже 60 % зума панели превращаются в **живые overview-миниатюры**; сверху —
+  **миникарта** и RIG-подобный **HUD** (CPU/RAM, время кадра, часы).
+* **tmux на максималках.** Демон держит мир, даже когда окно закрыто. Split, направленный фокус,
+  present/zoom, **broadcast (synchronize) ввода** на кластер, **scroll view** по всему скроллбэку,
+  **поиск по выводам всех панелей** с прыжком к строке, **undo close** (экран и скроллбэк
+  возвращаются, шелл — новый), **рецепты** (`taddctl up dev.toml`), перестраивающие мир целиком,
+  закладки и холодный рестарт, который восстанавливает мир *и* его скроллбэк.
+* **AI-ready по умолчанию.** Всё состояние машиночитаемо через Unix-сокет (JSON-RPC): панели,
+  геометрия, фокус, камера, broadcast-набор, снимки экранов, поиск, ожидания. Встроенный stdio
+  **MCP-сервер** (`tadd-mcp`, 13 инструментов) позволяет любому агенту смотреть, печатать,
+  запускать, ждать, делить панели, искать и рассылать ввод в настоящем терминале — без скрейпинга
+  экрана.
+* **Ноль GPU, ноль облака, ноль аккаунтов.** CPU-рендер (`winit` + `softbuffer` + `ab_glyph`),
+  собственный VT500-парсер, собственная модель экрана, собственный протокол. Никто никуда не звонит.
+
+## Скриншоты
+
+| | |
+|---|---|
+| ![холст](shots/s1-demo-calm.png) | ![scroll view](shots/s2-scroll-top.png) |
+| **Холст** — 4 панели, живой текст, фокусная рамка, кластер, миникарта, HUD (`--theme calm`) | **Scroll view** — `Ctrl+B [` снимает скроллбэк, `[SCROLL 1/41]`, курсор скрыт |
+| ![поиск](shots/s2-search.png) | ![overview](shots/s1-fit-overview.png) |
+| **Поиск** — `Ctrl+B /`, `SB-37` → `matches 1 / total 1`, Enter прыгает и подсвечивает | **Overview** — `F1` / zoom < 60 %: живые миниатюры, статусы, CPU-бары |
+| ![rig](shots/s1-demo-rig.png) | ![rig live](shots/s1-canvas-rig.png) |
+| **`--theme rig`** — янтарный монохром + сканлайны | **Живой демон, rig** — fish, htop, ls, лог |
+
+## Сборка и запуск
+
+Требования: Linux, стабильный Rust, X11 или Wayland (проверено на X11). GPU не нужен, runtime-зависимостей
+кроме libc нет.
+
+```bash
+git clone https://github.com/kostyk348/tadd && cd tadd
+cargo build --release
+# бинарники: target/release/{tadd,taddctl,tadterm,tadd-mcp}
+```
+
+```bash
+export TADD_SOCK=/tmp/tadd.sock
+target/release/tadd --shell /bin/fish --cols 90 --rows 24 --state /tmp/tadd-world.json &
+target/release/taddctl world                  # панели, камера, фокус, broadcast
+target/release/taddctl split --dir right      # новая панель справа
+target/release/taddctl send-line --pane 1 'htop'
+target/release/taddctl search HELLO           # поиск по скроллбэку + экранам
+target/release/taddctl up recipes/dev.toml    # перестроить мир по рецепту
+target/release/tadterm                        # окно-холст
+```
+
+Сокет демона по умолчанию: `$TADD_SOCK` → `$XDG_RUNTIME_DIR/tadd/tadd.sock` → `/tmp/tadd-$UID/tadd.sock`;
+мир персистится рядом (`--state`, дефолт `<каталог сокета>/world.json` + `<state>.screens.json`).
+
+## Клавиши и мышь
+
+Префикс — **`Ctrl+B`** (как в tmux; сам префикс в шелл не уходит).
+
+| Клавиша | Действие | Клавиша | Действие |
+|---|---|---|---|
+| `n` / `\|` | split вправо | `[` | scroll view (снимок скроллбэка) |
+| `d` / `-` | split вниз | `/` | оверлей поиска → прыжок к совпадению |
+| `x` | закрыть панель | `s` | broadcast ввода на кластер фокусной панели |
+| `h/j/k/l`, стрелки | направленный фокус | `b` / `B` | закладка `bN` / к следующей закладке |
+| `Tab`, `o` | следующая панель | `u` | undelete последней закрытой панели |
+| `z`, `F2` | present (вписать фокусную / вернуть) | `c` | центрировать камеру на фокусной |
+| `m`, `F1` | fit all | `0` | zoom 100 % |
+| `Space` | следующий шаг зума | `?` | help-оверлей |
+| `Esc` | отмена префикса | | |
+
+В scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. В поиске: ввод, `Backspace`,
+`Enter` (искать), `j/k` (выбор), `Enter` (прыжок), `Esc` (закрыть).
+
+**Мышь:** клик по панели — фокус; drag заголовка — перенос; drag правого/нижнего края или угла —
+ресайз; drag пустого — пан; колесо — пан (3 клетки), `Shift`+колесо — по горизонтали,
+`Ctrl`+колесо — зум вокруг курсора; клик по миникарте — прыжок; double-click по пустому — fit all.
+Темы: `--theme calm` (дефолт) и `--theme rig` (янтарный монохром + сканлайны).
+
+## Рецепты
+
+`taddctl up FILE.toml` перестраивает мир сессии по рецепту — панели на заданных (или авто)
+координатах, с shell/cwd/argv и опциональной командой, набираемой после спавна:
+
+```toml
+name = "dev"
+[camera]
+x = -0.5
+y = 0.0
+zoom = 1.0
+[[panes]]
+x = 0
+y = 0
+cols = 90
+rows = 24
+command = "ls"
+[[panes]]
+x = 91
+y = 0
+cols = 70
+rows = 24
+command = "htop"
+```
+
+Готовые примеры: [`recipes/dev.toml`](recipes/dev.toml), [`recipes/debug.toml`](recipes/debug.toml).
+
+## MCP для AI-агентов
+
+`tadd-mcp` — stdio MCP-сервер (JSON-RPC 2.0, один JSON-объект на строку), соединяющий любой
+MCP-клиент с демоном:
+
+```json
+{ "mcpServers": { "tadd": { "command": "/path/to/tadd-mcp", "env": { "TADD_SOCK": "/tmp/tadd.sock" } } } }
+```
+
+| Инструмент | Что делает |
+|---|---|
+| `tadd_list_sessions` | таблица сессий (размер, alive, pid, панели, shell) |
+| `tadd_world` | JSON мира + сводка: панели, геометрия, камера, фокус, broadcast |
+| `tadd_snapshot` | текст экрана (опционально со скроллбэком) |
+| `tadd_run` | напечатать команду, дождаться паттерна (или idle), вернуть `{matched, reason, text}` |
+| `tadd_send_keys` | сырые байты в панель |
+| `tadd_pane_new`, `tadd_split`, `tadd_pane_close`, `tadd_pane_resize`, `tadd_focus` | правка мира |
+| `tadd_search` | поиск по выводам (панель/строка/признак scrollback) |
+| `tadd_broadcast` | задать/снять broadcast-набор |
+| `tadd_undelete` | вернуть последнюю закрытую панель |
+
+Подробнее — [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
+
+## Архитектура
+
+```
+                 +-------------------------- tadd (демон) ----------------------------+
+                 |  Мир на сессию: панели (x,y,cols,rows), камера, фокус, закладки,  |
+   tadterm  <--->|  broadcast-набор, attention                                      |
+   (холст)  UDS  |  VT-движок (свой VT500 -> Screen)      поиск по scrollback+экрану|
+   taddctl  <--->|  PTY на панель (forkpty, TERM=xterm-256color)  world.json        |
+   tadd-mcp  <-> |  layout + статистика CPU/RAM (~2 Гц)   + <state>.screens.json    |
+   агенты        |  события: frame / layout / stats / exit / bell                    |
+                 +------------------------------------------------------------------+
+```
+
+| Крейт | Роль | Тесты |
+|---|---|---|
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`) | 70 |
+| [`crates/tadd-proto`](crates/tadd-proto) | типы провода JSON-RPC v3 (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
+| [`crates/tadd`](crates/tadd) | демон: мир панелей, PTY-сессии, broadcast-фанаут, поиск, рецепты, undelete, статистика, персист | 8 |
+| [`crates/taddctl`](crates/taddctl) | CLI для каждого RPC-метода | — |
+| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, scroll view, поиск, темы | 71 |
+| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP-сервер, 13 инструментов | 40 |
+
+Дизайн-доки: [`docs/CONCEPT.md`](docs/CONCEPT.md) (бесконечный холст + tmux-max + AI-ready),
+[`docs/S0.md`](docs/S0.md) (ядро + окно), [`docs/S1.md`](docs/S1.md) (холст),
+[`docs/S2.md`](docs/S2.md) (сессии max + MCP).
+
+## Проверено запуском
+
+```bash
+cargo test --workspace        # 189 тестов, 0 failed; ноль предупреждений
+bash scripts/smoke_s0.sh      # SMOKE OK   — bash, echo, скроллбэк, resize, signal, kill
+bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
+bash scripts/smoke_s1.sh      # SMOKE_S1 OK — split, stty size, attention, exit code, stats, персист
+bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, рецепты, холодный рестарт, undelete
+bash scripts/test_mcp.sh      # MCP TEST OK — реальный демон + tadd-mcp по stdio
+bash scripts/e2e_s1.sh        # E2E_S1 OK  — живое окно на DISPLAY=:0: префикс, split, fit, колесо
+bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыжок, sync-фанаут, закладки, undelete
+```
+
+`e2e_*.sh` гоняют настоящее окно через `xdotool`/XTEST на `DISPLAY=:0` и складывают скриншоты в
+`shots/`; drag-перенос и drag-ресайз мышью тоже проверены вживую (`(0,0)→(5,3)` и `40×10→43×12`).
+
+## Статус и дорожная карта
+
+| Срез | Что | Статус |
+|---|---|---|
+| **S0** | VT-парсер, демон, JSON-RPC, CPU-окно | ✅ готово |
+| **S1** | Бесконечный холст: мир, камера/зум, overview, кластеры, миникарта, HUD, префикс, мышь, персист | ✅ готово |
+| **S2** | Broadcast, поиск, scroll view, закладки, undelete, рецепты, холодный рестарт, **MCP-сервер** | ✅ готово (v0.3.0) |
+| **S3** | Журнал блоков команд через OSC 133 (cmd/cwd/exit/длительность/вывод), Ask / Explain / Fix / Rerun, агент-цикл | ⏳ дальше |
+| **S4** | Корпус `vttest`, IME, kitty keyboard/graphics, гейты латентности, неделя догфуда | ⏳ |
+
+## Честные границы
+
+Прочитай [`LIMITATIONS.md`](LIMITATIONS.md), прежде чем чему-то верить. Главное: нет reflow при
+ресайзе; нет IME / буфера обмена / выделения мышью; scroll view только для чтения (без yank);
+скроллбэк капнут (5000 строк живьём, последние 2000 восстанавливаются); `clear` (`ESC[3J`) чистит
+скроллбэк как xterm; broadcast влияет только на ввод и не персистится; MCP-вызовы блокирующие, без
+таймаута на чтение; Wayland не проверялся (проверен X11); корпуса `vttest` пока нет.
+
+## Провенанс
+
+Вырос из дайджеста «Музея потерянных идей» (`lost-tech-museum`, `data/lost-ideas-1980s-2000s.json` —
+записи `beos`, `winfs`, `xanadu`) и из `zui-tad-shell` (BTRON-модель RO/VO, `tad-core`, `phosphor`).
+Терминал как объект, который можно разместить на холсте сколько угодно раз, — это TAD/RO-VO
+(xanadu) + живые запросы BeOS + локальный граф WinFS в фосфорной шкуре Dead Space RIG × Signalis.
+
+## Лицензия
+
+MIT — см. [LICENSE](LICENSE).
