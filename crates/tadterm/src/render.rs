@@ -171,7 +171,7 @@ pub fn indexed_color(idx: u8, theme: &Theme) -> u32 {
     theme.palette[idx as usize]
 }
 
-fn fill_rect(buf: &mut [u32], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32) {
+pub fn fill_rect(buf: &mut [u32], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32) {
     if x >= w || y >= h || rw == 0 || rh == 0 {
         return;
     }
@@ -185,7 +185,7 @@ fn fill_rect(buf: &mut [u32], w: u32, h: u32, x: u32, y: u32, rw: u32, rh: u32, 
     }
 }
 
-fn draw_mask(
+pub fn draw_mask(
     buf: &mut [u32],
     w: u32,
     h: u32,
@@ -257,6 +257,19 @@ pub fn render_frame(
     cell_h: u32,
     theme: &Theme,
 ) -> (u32, u32, Vec<u32>) {
+    render_frame_ex(frame, font, cell_w, cell_h, theme, frame.cursor_visible)
+}
+
+/// Like [`render_frame`], but the cursor is drawn only when `show_cursor` is
+/// true (used by canvas panes: only the focused pane shows a cursor).
+pub fn render_frame_ex(
+    frame: &Frame,
+    font: &Font,
+    cell_w: u32,
+    cell_h: u32,
+    theme: &Theme,
+    show_cursor: bool,
+) -> (u32, u32, Vec<u32>) {
     let cols = frame.cols as u32;
     let rows = frame.rows as u32;
     if cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 {
@@ -323,7 +336,7 @@ pub fn render_frame(
         }
     }
 
-    if frame.cursor_visible {
+    if show_cursor && frame.cursor_visible {
         let cr = frame.cursor[0] as u32;
         let cc = frame.cursor[1] as u32;
         if cr < rows && cc < cols {
@@ -402,6 +415,7 @@ mod tests {
         let Some(font) = font() else { return };
         let theme = Theme::calm();
         let frame = Frame {
+            pane: 0,
             session: "t".into(),
             cols: 4,
             rows: 2,
@@ -478,6 +492,7 @@ mod tests {
         let cell_w = font.cell_w;
         let cell_h = font.cell_h;
         let mk = |cells: Vec<CellDto>, cols: u16, rows: u16| Frame {
+            pane: 0,
             session: "t".into(),
             cols,
             rows,

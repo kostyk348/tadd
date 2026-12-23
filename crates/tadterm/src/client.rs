@@ -1,6 +1,6 @@
-//! Unix-socket client for the `tadd` daemon: attach, input, resize, detach,
-//! and a background reader thread that turns `frame`/`exit`/`bell` events into
-//! [`ClientMsg`]s.
+//! Unix-socket client for the `tadd` daemon: attach, pane-addressed input and
+//! canvas operations, plus a background reader thread that turns
+//! `frame`/`layout`/`stats`/`exit`/`bell` events into [`ClientMsg`]s.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -12,15 +12,19 @@ use std::thread;
 
 use serde_json::Value;
 use tadd_proto::{
-    AttachParams, AttachResult, ExitInfo, Frame, InputParams, Req, ResizeParams, Resp, SessionRef,
+    AttachParams, AttachResult, BookmarkAddParams, BookmarkRemoveParams, CameraSetParams,
+    ExitInfo, Frame, InputParams, PaneEvent, PaneGeometryParams, PaneMoveParams, PaneNewParams,
+    PaneRef, Req, ResizeParams, Resp, SessionRef, SplitParams, Stats, World,
 };
 
 /// Messages delivered from the daemon reader thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum ClientMsg {
     Frame(Frame),
+    Layout(World),
+    Stats(Stats),
     Exit(ExitInfo),
-    Bell(String),
+    Bell(PaneEvent),
     Disconnected(String),
 }
 
@@ -53,7 +57,7 @@ fn send_req(w: &mut impl Write, req: &Req) -> io::Result<()> {
 }
 
 /// Client handle for fire-and-forget requests after attach (responses to
-/// these are consumed and ignored by the reader thread).
+/// these are consumed and ignored by the reader thread; errors are logged).
 #[derive(Debug)]
 pub struct ClientHandle {
     writer: Mutex<UnixStream>,
@@ -73,31 +77,96 @@ impl ClientHandle {
         Ok(id)
     }
 
-    pub fn input(&self, data: &[u8]) -> io::Result<()> {
+    /// Raw input bytes to a specific pane.
+    pub fn input(&self, pane: u32, data: &[u8]) -> io::Result<()> {
         if data.is_empty() {
             return Ok(());
         }
-        let params = serde_json::to_value(InputParams { session: self.session.clone(), data: data.to_vec() })
-            .map_err(|e| invalid(format!("serialize: {e}")))?;
-        self.send("input", params).map(|_| ())
+        let params = InputParams { session: self.session.clone(), pane, data: data.to_vec() };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("input", v).map(|_| ())
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> io::Result<()> {
-        let params = serde_json::to_value(ResizeParams { session: self.session.clone(), cols, rows })
-            .map_err(|e| invalid(format!("serialize: {e}")))?;
-        self.send("resize", params).map(|_| ())
+    /// Resize a pane's PTY/screen (also updates pane geometry server-side).
+    pub fn resize_pane(&self, pane: u32, cols: u16, rows: u16) -> io::Result<()> {
+        let params = ResizeParams { session: self.session.clone(), pane, cols, rows };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("resize", v).map(|_| ())
+    }
+
+    pub fn set_geometry(&self, pane: u32, x: i32, y: i32, cols: u16, rows: u16) -> io::Result<()> {
+        let params = PaneGeometryParams { session: self.session.clone(), pane, x, y, cols, rows };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("pane.set_geometry", v).map(|_| ())
+    }
+
+    pub fn move_pane(&self, pane: u32, x: i32, y: i32) -> io::Result<()> {
+        let params = PaneMoveParams { session: self.session.clone(), pane, x, y };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("pane.move", v).map(|_| ())
+    }
+
+    pub fn split(&self, near: u32, dir: &str) -> io::Result<()> {
+        let params = SplitParams {
+            session: self.session.clone(),
+            near,
+            dir: dir.to_string(),
+            cols: None,
+            rows: None,
+            shell: None,
+            cwd: None,
+            argv: None,
+        };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("split", v).map(|_| ())
+    }
+
+    /// Create a pane (session is filled from the handle).
+    pub fn pane_new(&self, mut params: PaneNewParams) -> io::Result<()> {
+        params.session = self.session.clone();
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("pane.new", v).map(|_| ())
+    }
+
+    pub fn close_pane(&self, pane: u32) -> io::Result<()> {
+        let params = PaneRef { session: self.session.clone(), pane };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("pane.close", v).map(|_| ())
+    }
+
+    pub fn focus(&self, pane: u32) -> io::Result<()> {
+        let params = PaneRef { session: self.session.clone(), pane };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("pane.focus", v).map(|_| ())
+    }
+
+    pub fn camera_set(&self, x: f32, y: f32, zoom: f32) -> io::Result<()> {
+        let params = CameraSetParams { session: self.session.clone(), x, y, zoom };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("camera.set", v).map(|_| ())
+    }
+
+    pub fn bookmark_add(&self, name: &str, x: f32, y: f32, zoom: f32) -> io::Result<()> {
+        let params = BookmarkAddParams { session: self.session.clone(), name: name.to_string(), x, y, zoom };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("bookmark.add", v).map(|_| ())
+    }
+
+    pub fn bookmark_remove(&self, name: &str) -> io::Result<()> {
+        let params = BookmarkRemoveParams { session: self.session.clone(), name: name.to_string() };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("bookmark.remove", v).map(|_| ())
     }
 
     pub fn detach(&self) -> io::Result<()> {
-        let params = serde_json::to_value(SessionRef { session: self.session.clone() })
-            .map_err(|e| invalid(format!("serialize: {e}")))?;
-        self.send("detach", params).map(|_| ())
+        let params = SessionRef { session: self.session.clone() };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.send("detach", v).map(|_| ())
     }
 }
 
 /// Read lines until the response with `id` arrives (skipping events and
-/// responses with other ids, which can only be stray pushes during the sync
-/// phase).
+/// responses with other ids).
 fn read_until_resp<R: BufRead>(reader: &mut R, id: u64) -> io::Result<Resp> {
     let mut line = String::new();
     loop {
@@ -124,8 +193,7 @@ fn read_until_resp<R: BufRead>(reader: &mut R, id: u64) -> io::Result<Resp> {
     }
 }
 
-/// Synchronous request/response round-trip (used before attaching, e.g. by
-/// tools that only need one call).
+/// Synchronous request/response round-trip (used before attaching).
 pub fn rpc(stream: &mut UnixStream, id: u64, method: &str, params: Value) -> io::Result<Resp> {
     let req = Req { id, method: method.to_string(), params };
     send_req(stream, &req)?;
@@ -133,16 +201,15 @@ pub fn rpc(stream: &mut UnixStream, id: u64, method: &str, params: Value) -> io:
     read_until_resp(&mut reader, id)
 }
 
-/// Blocking connect + attach.
-///
-/// Returns the write handle, the event receiver (filled by the background
-/// reader thread) and the initial frame from `AttachResult`.
+/// Blocking connect + attach (S1): returns the write handle, the event
+/// receiver (filled by the background reader thread) and the full
+/// [`AttachResult`] (pane-0 frame + world).
 pub fn connect_and_attach(
     socket: &Path,
     session: &str,
     cols: u16,
     rows: u16,
-) -> io::Result<(ClientHandle, Receiver<ClientMsg>, Frame)> {
+) -> io::Result<(ClientHandle, Receiver<ClientMsg>, AttachResult)> {
     let mut stream = UnixStream::connect(socket)?;
     let params = serde_json::to_value(AttachParams { session: session.to_string(), cols, rows })
         .map_err(|e| invalid(format!("serialize: {e}")))?;
@@ -170,7 +237,7 @@ pub fn connect_and_attach(
             session: session.to_string(),
         },
         rx,
-        res.frame,
+        res,
     ))
 }
 
@@ -197,33 +264,33 @@ fn spawn_reader<R: BufRead + Send + 'static>(mut reader: R, tx: Sender<ClientMsg
                         }
                     };
                     let Some(ev) = v.get("event").and_then(|e| e.as_str()) else {
-                        // Response to an async request (input/resize/detach): ignore.
-                        continue;
-                    };
-                    let data = v.get("data").cloned().unwrap_or(Value::Null);
-                    match ev {
-                        "frame" => {
-                            if let Ok(f) = serde_json::from_value::<Frame>(data) {
-                                if tx.send(ClientMsg::Frame(f)).is_err() {
-                                    break;
+                        // Response to a fire-and-forget request: log errors, never panic.
+                        if let Some(id) = v.get("id") {
+                            if let Ok(resp) = serde_json::from_value::<Resp>(v.clone()) {
+                                if !resp.ok {
+                                    eprintln!(
+                                        "tadterm: daemon error (id {}): {}",
+                                        id,
+                                        resp.error.unwrap_or_else(|| "unknown error".into())
+                                    );
                                 }
                             }
                         }
-                        "exit" => {
-                            if let Ok(x) = serde_json::from_value::<ExitInfo>(data) {
-                                let _ = tx.send(ClientMsg::Exit(x));
-                            }
+                        continue;
+                    };
+                    let data = v.get("data").cloned().unwrap_or(Value::Null);
+                    let msg = match ev {
+                        "frame" => serde_json::from_value::<Frame>(data).ok().map(ClientMsg::Frame),
+                        "layout" => serde_json::from_value::<World>(data).ok().map(ClientMsg::Layout),
+                        "stats" => serde_json::from_value::<Stats>(data).ok().map(ClientMsg::Stats),
+                        "exit" => serde_json::from_value::<ExitInfo>(data).ok().map(ClientMsg::Exit),
+                        "bell" => serde_json::from_value::<PaneEvent>(data).ok().map(ClientMsg::Bell),
+                        _ => None,
+                    };
+                    if let Some(m) = msg {
+                        if tx.send(m).is_err() {
+                            break;
                         }
-                        "bell" => {
-                            let s = data
-                                .get("session")
-                                .and_then(|s| s.as_str())
-                                .map(|s| s.to_string())
-                                .or_else(|| data.as_str().map(|s| s.to_string()))
-                                .unwrap_or_default();
-                            let _ = tx.send(ClientMsg::Bell(s));
-                        }
-                        _ => {}
                     }
                 }
                 Err(e) => {
@@ -235,8 +302,7 @@ fn spawn_reader<R: BufRead + Send + 'static>(mut reader: R, tx: Sender<ClientMsg
     });
 }
 
-/// Check whether a daemon is reachable and answers `ping` (used for nicer CLI
-/// errors and tests).
+/// Check whether a daemon is reachable and answers `ping`.
 pub fn ping(socket: &Path) -> io::Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     let resp = rpc(&mut stream, 1, "ping", Value::Null)?;
@@ -251,7 +317,7 @@ pub fn ping(socket: &Path) -> io::Result<Value> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use tadd_proto::CellDto;
+    use tadd_proto::{Camera, CellDto, PaneInfo};
 
     fn tmp_sock(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tadterm-client-test-{}-{}", std::process::id(), name));
@@ -260,8 +326,9 @@ mod tests {
         dir.join("tad.sock")
     }
 
-    fn frame_text(session: &str) -> Frame {
+    fn frame_text(session: &str, pane: u32) -> Frame {
         Frame {
+            pane,
             session: session.into(),
             cols: 2,
             rows: 1,
@@ -280,6 +347,30 @@ mod tests {
         }
     }
 
+    fn world_s(session: &str) -> World {
+        World {
+            session: session.into(),
+            panes: vec![PaneInfo {
+                id: 0,
+                x: 0,
+                y: 0,
+                cols: 2,
+                rows: 1,
+                title: "t".into(),
+                shell: "/bin/sh".into(),
+                cwd: None,
+                argv: None,
+                alive: true,
+                exit_code: None,
+                attention: false,
+                cpu_pct: 0.0,
+            }],
+            camera: Camera::default(),
+            focus: Some(0),
+            bookmarks: vec![],
+        }
+    }
+
     #[test]
     fn default_socket_path_respects_env() {
         let old = std::env::var("TADD_SOCK").ok();
@@ -292,7 +383,6 @@ mod tests {
             ps.ends_with("tadd/tadd.sock") || ps.starts_with("/tmp/tadd-"),
             "unexpected default path: {p:?}"
         );
-        // XDG_RUNTIME_DIR takes precedence when set.
         let old_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
         std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1234");
         assert_eq!(default_socket_path(), PathBuf::from("/run/user/1234/tadd/tadd.sock"));
@@ -306,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn attach_events_input_resize_detach() {
+    fn attach_events_and_canvas_ops() {
         let sock = tmp_sock("attach");
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
@@ -314,63 +404,133 @@ mod tests {
             let mut r = BufReader::new(stream.try_clone().unwrap());
             let mut w = stream;
             let mut line = String::new();
-            let mut seen = Vec::new();
+            let mut seen: Vec<(String, Value)> = Vec::new();
             loop {
                 line.clear();
                 if r.read_line(&mut line).unwrap() == 0 {
                     break;
                 }
                 let req: Req = serde_json::from_str(line.trim()).unwrap();
-                seen.push(req.method.clone());
-                match req.method.as_str() {
+                let method = req.method.clone();
+                seen.push((req.method.clone(), req.params.clone()));
+                match method.as_str() {
                     "attach" => {
-                        let res = AttachResult { frame: frame_text("s") };
+                        let res = AttachResult { frame: frame_text("s", 0), world: Some(world_s("s")) };
                         let resp = Resp::ok(req.id, serde_json::to_value(res).unwrap());
                         writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
                         w.flush().unwrap();
-                        // Push a bell and then a frame event.
-                        let bell = tadd_proto::Evt::new("bell", serde_json::to_value(SessionRef { session: "s".into() }).unwrap());
+                        // Push layout, stats, bell, frame and exit events.
+                        let ev = tadd_proto::Evt::new("layout", serde_json::to_value(world_s("s")).unwrap());
+                        writeln!(w, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+                        let stats = Stats { session: "s".into(), panes: vec![], cpu_pct: 12.0, mem_used_mb: 100, mem_total_mb: 200 };
+                        let ev = tadd_proto::Evt::new("stats", serde_json::to_value(stats).unwrap());
+                        writeln!(w, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+                        let bell = tadd_proto::Evt::new("bell", serde_json::to_value(PaneEvent { session: "s".into(), pane: 0 }).unwrap());
                         writeln!(w, "{}", serde_json::to_string(&bell).unwrap()).unwrap();
-                        let mut f = frame_text("s");
+                        let mut f = frame_text("s", 0);
                         f.seq = 8;
                         let ev = tadd_proto::Evt::new("frame", serde_json::to_value(&f).unwrap());
                         writeln!(w, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
-                        let ex = tadd_proto::Evt::new("exit", serde_json::to_value(ExitInfo { session: "s".into(), code: 0 }).unwrap());
+                        let ex = tadd_proto::Evt::new("exit", serde_json::to_value(ExitInfo { session: "s".into(), pane: 0, code: 0 }).unwrap());
                         writeln!(w, "{}", serde_json::to_string(&ex).unwrap()).unwrap();
                         w.flush().unwrap();
                     }
-                    "input" | "resize" | "detach" => {
+                    "detach" => {
                         let resp = Resp::ok(req.id, serde_json::json!({}));
                         writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
                         w.flush().unwrap();
-                        if req.method == "detach" {
-                            break;
-                        }
+                        break;
                     }
-                    _ => {}
+                    "input" => {
+                        // Return an error response once: the reader must survive it.
+                        let resp = Resp::err(req.id, "no such pane");
+                        writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                        w.flush().unwrap();
+                        let f = frame_text("s", 0);
+                        let ev = tadd_proto::Evt::new("frame", serde_json::to_value(&f).unwrap());
+                        writeln!(w, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+                        w.flush().unwrap();
+                    }
+                    _ => {
+                        let resp = Resp::ok(req.id, serde_json::json!({}));
+                        writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                        w.flush().unwrap();
+                    }
                 }
             }
             seen
         });
 
-        let (client, rx, frame) = connect_and_attach(&sock, "s", 2, 1).unwrap();
-        assert_eq!(frame.text(), "OK");
-        assert_eq!(frame.seq, 7);
-        client.input("привет".as_bytes()).unwrap();
-        client.resize(3, 2).unwrap();
+        let (client, rx, attach) = connect_and_attach(&sock, "s", 2, 1).unwrap();
+        assert_eq!(attach.frame.text(), "OK");
+        assert_eq!(attach.frame.seq, 7);
+        assert_eq!(attach.world.as_ref().unwrap().panes.len(), 1);
 
-        // Collect events: bell, frame(seq 8), exit.
+        // Events pushed right after attach: layout, stats, bell, frame, exit.
         let mut msgs = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             msgs.push(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
         }
-        assert!(matches!(&msgs[0], ClientMsg::Bell(s) if s == "s"));
-        assert!(matches!(&msgs[1], ClientMsg::Frame(f) if f.seq == 8));
-        assert!(matches!(&msgs[2], ClientMsg::Exit(x) if x.code == 0));
+        assert!(matches!(&msgs[0], ClientMsg::Layout(w) if w.session == "s"));
+        assert!(matches!(&msgs[1], ClientMsg::Stats(s) if (s.cpu_pct - 12.0).abs() < 0.01));
+        assert!(matches!(&msgs[2], ClientMsg::Bell(e) if e.pane == 0));
+        assert!(matches!(&msgs[3], ClientMsg::Frame(f) if f.seq == 8));
+        assert!(matches!(&msgs[4], ClientMsg::Exit(x) if x.code == 0));
 
+        client.input(1, "привет".as_bytes()).unwrap();
+        // The error response for input must not kill the reader; a frame follows.
+        match rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+            ClientMsg::Frame(f) => assert_eq!(f.seq, 7),
+            other => panic!("expected frame after error response, got {other:?}"),
+        }
+        client.resize_pane(1, 30, 10).unwrap();
+        client.set_geometry(1, 2, 3, 40, 12).unwrap();
+        client.move_pane(1, 5, 6).unwrap();
+        client.split(1, "down").unwrap();
+        client
+            .pane_new(PaneNewParams {
+                session: String::new(),
+                x: Some(0),
+                y: Some(0),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            })
+            .unwrap();
+        client.close_pane(1).unwrap();
+        client.focus(1).unwrap();
+        client.camera_set(1.5, 2.5, 1.25).unwrap();
+        client.bookmark_add("home", 0.0, 0.0, 1.0).unwrap();
+        client.bookmark_remove("home").unwrap();
         client.detach().unwrap();
         let seen = server.join().unwrap();
-        assert_eq!(seen, vec!["attach", "input", "resize", "detach"]);
+        let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "attach",
+                "input",
+                "resize",
+                "pane.set_geometry",
+                "pane.move",
+                "split",
+                "pane.new",
+                "pane.close",
+                "pane.focus",
+                "camera.set",
+                "bookmark.add",
+                "bookmark.remove",
+                "detach"
+            ]
+        );
+        let find = |m: &str| seen.iter().find(|(name, _)| name == m).map(|(_, p)| p.clone()).unwrap();
+        assert_eq!(find("input")["pane"], 1);
+        assert_eq!(find("pane.move")["x"], 5);
+        assert_eq!(find("split")["dir"], "down");
+        assert_eq!(find("split")["near"], 1);
+        assert_eq!(find("pane.new")["session"], "s");
+        assert_eq!(find("camera.set")["zoom"], 1.25);
+        assert_eq!(find("bookmark.add")["name"], "home");
         let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 

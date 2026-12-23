@@ -22,10 +22,10 @@ pub struct GlyphMask {
 
 pub struct Font {
     /// Primary face: provides metrics and most glyphs.
-    inner: FontVec,
+    inner: Rc<FontVec>,
     /// Fallback faces (box drawing, symbols, CJK) tried when the primary has
     /// no glyph for a character.
-    fallbacks: Vec<FontVec>,
+    fallbacks: Rc<Vec<FontVec>>,
     pub size: f32,
     pub path: PathBuf,
     /// Cell width in pixels: ceil(advance('M')).
@@ -141,9 +141,47 @@ impl Font {
     }
 
     fn from_vec(inner: FontVec, fallbacks: Vec<FontVec>, path: PathBuf, size: f32) -> Font {
-        let scale = PxScale::from(size);
-        let sf = inner.as_scaled(scale);
-        let m_id = inner.glyph_id('M');
+        let inner = Rc::new(inner);
+        let fallbacks = Rc::new(fallbacks);
+        let mut f = Font {
+            inner,
+            fallbacks,
+            size,
+            path,
+            cell_w: 1,
+            cell_h: 1,
+            ascent: 0.0,
+            descent: 0.0,
+            baseline: 1,
+            cache: RefCell::new(HashMap::new()),
+        };
+        f.recompute();
+        f
+    }
+
+    /// Derive a new font at another pixel size, sharing the loaded faces.
+    pub fn scaled(&self, size: f32) -> Font {
+        let size = if size.is_finite() && size >= 4.0 { size } else { self.size };
+        let mut f = Font {
+            inner: self.inner.clone(),
+            fallbacks: self.fallbacks.clone(),
+            size,
+            path: self.path.clone(),
+            cell_w: 1,
+            cell_h: 1,
+            ascent: 0.0,
+            descent: 0.0,
+            baseline: 1,
+            cache: RefCell::new(HashMap::new()),
+        };
+        f.recompute();
+        f
+    }
+
+    fn recompute(&mut self) {
+        let scale = PxScale::from(self.size);
+        let sf = self.inner.as_scaled(scale);
+        let m_id = self.inner.glyph_id('M');
         let advance = sf.h_advance(m_id);
         let cell_w = advance.ceil().max(1.0) as u32;
         let ascent = sf.ascent();
@@ -154,18 +192,11 @@ impl Font {
         let baseline = (((cell_h as f32 - glyph_box) / 2.0).floor() + ascent)
             .round()
             .clamp(1.0, (cell_h as f32 - 1.0).max(1.0)) as u32;
-        Font {
-            inner,
-            fallbacks,
-            size,
-            path,
-            cell_w,
-            cell_h,
-            ascent,
-            descent,
-            baseline,
-            cache: RefCell::new(HashMap::new()),
-        }
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        self.ascent = ascent;
+        self.descent = descent;
+        self.baseline = baseline;
     }
 
     /// Rasterized mask for `ch` at this font's size (cached).
@@ -186,7 +217,7 @@ impl Font {
         let scale = PxScale::from(self.size);
         // Primary face first, then fallbacks for characters it lacks
         // (box drawing, symbols, CJK).
-        for face in std::iter::once(&self.inner).chain(self.fallbacks.iter()) {
+        for face in std::iter::once(self.inner.as_ref()).chain(self.fallbacks.iter()) {
             let id = face.glyph_id(ch);
             if id == ab_glyph::GlyphId(0) {
                 continue;
@@ -220,6 +251,41 @@ impl Font {
             });
         }
         None
+    }
+}
+
+/// Per-integer-pixel-size font cache (glyph cache keyed by whole px size).
+pub struct FontSet {
+    base: Font,
+    by_px: HashMap<u32, Rc<Font>>,
+}
+
+impl FontSet {
+    pub fn new(base: Font) -> FontSet {
+        let mut set = FontSet { base, by_px: HashMap::new() };
+        let px = set.base.size.round().clamp(6.0, 96.0) as u32;
+        let base = set.base.scaled(px as f32);
+        set.by_px.insert(px, Rc::new(base));
+        set
+    }
+
+    pub fn base_size(&self) -> f32 {
+        self.base.size
+    }
+
+    /// Font scaled to `px` (clamped 6..=96), cached by integer size.
+    pub fn at(&mut self, px: u32) -> Rc<Font> {
+        let px = px.clamp(6, 96);
+        if let Some(f) = self.by_px.get(&px) {
+            return f.clone();
+        }
+        let f = Rc::new(self.base.scaled(px as f32));
+        self.by_px.insert(px, f.clone());
+        f
+    }
+
+    pub fn cached_sizes(&self) -> usize {
+        self.by_px.len()
     }
 }
 
@@ -264,5 +330,23 @@ mod tests {
             return;
         };
         assert!(f.path.exists());
+    }
+
+    #[test]
+    fn scaled_font_and_fontset_sizes() {
+        let Ok(f) = Font::load(None, 16.0) else {
+            eprintln!("skip: no font available");
+            return;
+        };
+        let small = f.scaled(8.0);
+        assert!(small.cell_w <= f.cell_w && small.cell_h < f.cell_h);
+        assert_eq!(small.size, 8.0);
+        let mut set = FontSet::new(f);
+        let a = set.at(12);
+        let b = set.at(12);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(a.size, 12.0);
+        let _c = set.at(500);
+        assert_eq!(set.cached_sizes(), 3);
     }
 }

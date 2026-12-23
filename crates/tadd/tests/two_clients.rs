@@ -177,12 +177,37 @@ fn two_clients_receive_frames_and_server_survives_bad_input() {
         Duration::from_secs(3),
     );
     assert_eq!(ra["ok"], Value::Bool(true), "attach A: {ra}");
+    // S1: attach returns AttachResult {frame: pane 0, world} and never resizes.
+    let att_a: AttachResult =
+        serde_json::from_value(ra["data"].clone()).expect("attach A data is AttachResult");
+    assert_eq!(att_a.frame.pane, 0);
+    let world_a = att_a.world.expect("attach must return the world");
+    assert_eq!(world_a.session, "t1");
+    assert_eq!(world_a.panes.len(), 1);
+    assert_eq!((world_a.panes[0].cols, world_a.panes[0].rows), (80, 24));
+    assert_eq!(world_a.focus, Some(0));
+    assert_eq!(world_a.camera.zoom, 1.0);
+
+    // A client window size must NOT resize the pane: canvas geometry is authoritative.
     let rb = b.call(
         "attach",
-        json!({"session": "t1", "cols": 80, "rows": 24}),
+        json!({"session": "t1", "cols": 132, "rows": 43}),
         Duration::from_secs(3),
     );
     assert_eq!(rb["ok"], Value::Bool(true), "attach B: {rb}");
+    let att_b: AttachResult =
+        serde_json::from_value(rb["data"].clone()).expect("attach B data is AttachResult");
+    assert_eq!((att_b.frame.cols, att_b.frame.rows), (80, 24));
+    let listed = setup.call("session.list", json!({}), Duration::from_secs(2));
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(listed["data"]["sessions"].clone()).expect("session.list");
+    let t1 = sessions.iter().find(|s| s.name == "t1").expect("t1 listed");
+    assert_eq!(
+        (t1.cols, t1.rows),
+        (80, 24),
+        "attach resized the session pane"
+    );
+    assert_eq!(t1.panes, 1);
 
     // While both are attached, another connection can snapshot without blocking.
     let snap = setup.call(

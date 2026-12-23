@@ -1,61 +1,200 @@
-//! winit 0.30 application: window + softbuffer surface + CPU renderer.
+//! winit 0.30 application: S1 canvas client (model, events, prefix keys,
+//! mouse drag/resize/pan/zoom, camera debounce) + softbuffer presentation.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use tadd_proto::Frame;
+use tadd_proto::{Camera, Frame, PaneInfo, Stats, World};
 
+use crate::canvas::{render_canvas, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
 use crate::font::Font;
-use crate::keys::encode_key;
-use crate::render::{render_frame, Theme};
+use crate::keys::{encode_key, is_prefix_key, prefix_command, PrefixCmd};
+use crate::layout::{
+    center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, hit_test, minimap_map,
+    minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
+};
+use crate::render::Theme;
+
+/// Camera debounce before pushing `camera.set` to the daemon.
+const CAMERA_DEBOUNCE: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 pub enum UserEvent {
     Client(ClientMsg),
+}
+
+/// Initial state passed to [`run_window`].
+pub struct StartState {
+    pub title: String,
+    pub font: Font,
+    pub theme: Theme,
+    pub world: World,
+    pub frames: HashMap<u32, Frame>,
+    pub stats: Option<Stats>,
+    pub client: Option<ClientHandle>,
+    pub rx: Option<Receiver<ClientMsg>>,
 }
 
 struct WindowState {
     window: Rc<Window>,
     _context: softbuffer::Context<Rc<Window>>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-    frame: Frame,
-    /// Grid size requested by the window geometry (may differ from frame dims
-    /// until the daemon answers a resize with a new frame).
-    cols: u16,
-    rows: u16,
     mods: ModifiersState,
     surface_size: (u32, u32),
+    size: (u32, u32),
+}
+
+#[derive(Clone)]
+struct Present {
+    pane: u32,
+    saved: Camera,
+}
+
+#[derive(Clone, Copy)]
+enum DragKind {
+    Move { pane: u32, ox: i32, oy: i32, cols: u16, rows: u16 },
+    Resize { pane: u32, ox: i32, oy: i32, ocols: u16, orows: u16 },
+    Pan,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    kind: DragKind,
+    start_px: (f64, f64),
+    start_cam: Camera,
+}
+
+pub struct Model {
+    world: World,
+    frames: HashMap<u32, Frame>,
+    stats: Option<Stats>,
+    camera: Camera,
+    present: Option<Present>,
+    help: bool,
+    prefix_pending: bool,
+    drag: Option<Drag>,
+    preview: Option<PanePreview>,
+    camera_dirty_at: Option<Instant>,
+    frame_ms: f32,
+    cursor: (f64, f64),
+    last_click: Option<(Instant, f64, f64)>,
+    base_cw: u32,
+    base_ch: u32,
+    base_px: f32,
+    title: String,
+}
+
+impl Model {
+    fn focused(&self) -> Option<u32> {
+        self.world.focus
+    }
+
+    fn pane(&self, id: u32) -> Option<&PaneInfo> {
+        self.world.panes.iter().find(|p| p.id == id)
+    }
+
+    fn view(&self, w: u32, h: u32) -> crate::layout::View {
+        crate::layout::View::new(w, h, self.base_cw, self.base_ch, self.base_px, self.camera)
+    }
+
+    fn mark_camera_dirty(&mut self) {
+        self.camera_dirty_at = Some(Instant::now());
+    }
+
+    fn center_focused(&mut self, w: u32, h: u32) {
+        if let Some(p) = self.focused().and_then(|id| self.pane(id)).cloned() {
+            self.camera = center_on_pane(&p, w, h, self.base_cw, self.base_ch, self.camera.zoom);
+            self.mark_camera_dirty();
+        }
+    }
+
+    fn fit_all(&mut self, w: u32, h: u32) {
+        self.camera = fit_all(&self.world.panes, w, h, self.base_cw, self.base_ch);
+        self.mark_camera_dirty();
+    }
+
+    fn zoom_to(&mut self, w: u32, h: u32, z: f32, at: Option<(f32, f32)>) {
+        self.camera = match at {
+            Some((sx, sy)) => zoom_at(self.camera, sx, sy, z, self.base_cw, self.base_ch),
+            None => zoom_center(self.camera, w, h, self.base_cw, self.base_ch, z),
+        };
+        self.mark_camera_dirty();
+    }
+
+    fn toggle_present(&mut self, w: u32, h: u32) {
+        if let Some(p) = self.present.take() {
+            self.camera = p.saved;
+            self.mark_camera_dirty();
+            return;
+        }
+        let Some(id) = self.focused() else { return };
+        let Some(pane) = self.pane(id).cloned() else { return };
+        let saved = self.camera;
+        self.present = Some(Present { pane: id, saved });
+        self.camera = fit_pane(&pane, w, h, self.base_cw, self.base_ch);
+        self.mark_camera_dirty();
+    }
+
+    fn focus_pane_local(&mut self, id: u32) {
+        if let Some(p) = self.world.panes.iter_mut().find(|p| p.id == id) {
+            p.attention = false;
+        }
+        self.world.focus = Some(id);
+    }
 }
 
 pub struct App {
-    title: String,
-    font: Font,
+    model: Model,
+    cache: CanvasCache,
     theme: Theme,
     client: Option<ClientHandle>,
-    pending_frame: Frame,
     win: Option<WindowState>,
 }
 
+pub fn local_hhmm() -> String {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return "--:--".to_string();
+        }
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    }
+}
+
+fn camera_differs(a: &Camera, b: &Camera) -> bool {
+    (a.x - b.x).abs() > 1e-3 || (a.y - b.y).abs() > 1e-3 || (a.zoom - b.zoom).abs() > 1e-3
+}
+
+fn effective_panes(world: &World, preview: Option<PanePreview>) -> Vec<PaneInfo> {
+    let mut panes = world.panes.clone();
+    if let Some(pv) = preview {
+        for p in panes.iter_mut() {
+            if p.id == pv.pane {
+                p.x = pv.x;
+                p.y = pv.y;
+                p.cols = pv.cols;
+                p.rows = pv.rows;
+            }
+        }
+    }
+    panes
+}
+
 impl App {
-    pub fn new(
-        title: String,
-        font: Font,
-        theme: Theme,
-        initial: Frame,
-        client: Option<ClientHandle>,
-        rx: Option<Receiver<ClientMsg>>,
-        proxy: EventLoopProxy<UserEvent>,
-    ) -> App {
-        if let Some(rx) = rx {
-            // Bridge the blocking client channel into the winit event loop.
+    pub fn new(start: StartState, proxy: EventLoopProxy<UserEvent>) -> App {
+        if let Some(rx) = start.rx {
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
                     if proxy.send_event(UserEvent::Client(msg)).is_err() {
@@ -64,41 +203,73 @@ impl App {
                 }
             });
         }
-        App {
-            title,
-            font,
-            theme,
-            client,
-            pending_frame: initial,
-            win: None,
-        }
+        let base_px = start.font.size.round().clamp(6.0, 96.0);
+        let base_font = start.font.scaled(base_px);
+        let base_cw = base_font.cell_w.max(1);
+        let base_ch = base_font.cell_h.max(1);
+        let cache = CanvasCache::new(start.font);
+        let camera = start.world.camera;
+        let model = Model {
+            world: start.world,
+            frames: start.frames,
+            stats: start.stats,
+            camera,
+            present: None,
+            help: false,
+            prefix_pending: false,
+            drag: None,
+            preview: None,
+            camera_dirty_at: None,
+            frame_ms: 0.0,
+            cursor: (0.0, 0.0),
+            last_click: None,
+            base_cw,
+            base_ch,
+            base_px,
+            title: start.title,
+        };
+        App { model, cache, theme: start.theme, client: start.client, win: None }
+    }
+
+    fn window_size(&self) -> (u32, u32) {
+        self.win.as_ref().map(|w| w.size).unwrap_or((1200, 800))
     }
 
     fn redraw(&mut self) {
         let Some(st) = &mut self.win else { return };
-        let size = st.window.inner_size();
-        let (fw, fh) = (size.width, size.height);
+        let (fw, fh) = st.size;
         if fw == 0 || fh == 0 {
             return;
         }
         if st.surface_size != (fw, fh) {
-            let (Some(w), Some(h)) = (NonZeroU32::new(fw), NonZeroU32::new(fh)) else {
-                return;
-            };
+            let (Some(w), Some(h)) = (NonZeroU32::new(fw), NonZeroU32::new(fh)) else { return };
             if st.surface.resize(w, h).is_err() {
                 return;
             }
             st.surface_size = (fw, fh);
         }
-        let (w, h, pixels) =
-            render_frame(&st.frame, &self.font, self.font.cell_w, self.font.cell_h, &self.theme);
+        let clock = local_hhmm();
+        let t0 = Instant::now();
+        let (w, h, pixels) = {
+            let state = CanvasState {
+                world: &self.model.world,
+                frames: &self.model.frames,
+                stats: self.model.stats.as_ref(),
+                camera: self.model.camera,
+                theme: &self.theme,
+                help: self.model.help,
+                prefix_pending: self.model.prefix_pending,
+                frame_ms: self.model.frame_ms,
+                clock,
+                preview: self.model.preview,
+            };
+            render_canvas(&mut self.cache, &state, fw, fh)
+        };
+        self.model.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if w == 0 || h == 0 {
             return;
         }
-        let Ok(mut buffer) = st.surface.buffer_mut() else {
-            return;
-        };
-        buffer.fill(self.theme.bg);
+        let Ok(mut buffer) = st.surface.buffer_mut() else { return };
         let bw = fw.min(w) as usize;
         let bh = fh.min(h) as usize;
         for y in 0..bh {
@@ -112,31 +283,433 @@ impl App {
     fn on_msg(&mut self, event_loop: &ActiveEventLoop, msg: ClientMsg) {
         match msg {
             ClientMsg::Frame(f) => {
-                if let Some(st) = &mut self.win {
-                    st.cols = f.cols;
-                    st.rows = f.rows;
-                    st.frame = f;
+                self.model.frames.insert(f.pane, f);
+                if let Some(st) = &self.win {
                     st.window.request_redraw();
-                } else {
-                    self.pending_frame = f;
+                }
+            }
+            ClientMsg::Layout(w) => {
+                let (vw, vh) = self.window_size();
+                let server_cam = w.camera;
+                self.model.world = w;
+                let ids: Vec<u32> = self.model.world.panes.iter().map(|p| p.id).collect();
+                self.model.frames.retain(|id, _| ids.contains(id));
+                // Accept the server camera only when not dragging and no unsent
+                // local camera change is pending (prevents ping-pong).
+                if self.model.drag.is_none()
+                    && self.model.camera_dirty_at.is_none()
+                    && camera_differs(&server_cam, &self.model.camera)
+                {
+                    self.model.camera = server_cam;
+                }
+                // Present mode survives layout changes; refit on the pane.
+                if let Some(pres) = self.model.present.clone() {
+                    let pane = self
+                        .model
+                        .world
+                        .panes
+                        .iter()
+                        .find(|p| p.id == pres.pane)
+                        .or_else(|| self.model.focused().and_then(|id| self.model.pane(id)))
+                        .cloned();
+                    if let Some(pane) = pane {
+                        self.model.present = Some(Present { pane: pane.id, saved: pres.saved });
+                        self.model.camera = fit_pane(
+                            &pane,
+                            vw,
+                            vh,
+                            self.model.base_cw,
+                            self.model.base_ch,
+                        );
+                    } else {
+                        self.model.camera = pres.saved;
+                        self.model.present = None;
+                    }
+                }
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+            }
+            ClientMsg::Stats(s) => {
+                for ps in &s.panes {
+                    if let Some(p) = self.model.world.panes.iter_mut().find(|p| p.id == ps.pane) {
+                        p.cpu_pct = ps.cpu_pct;
+                    }
+                }
+                self.model.stats = Some(s);
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
                 }
             }
             ClientMsg::Exit(info) => {
-                if let Some(st) = &mut self.win {
-                    let base = self.title.split(" [exited").next().unwrap_or(&self.title).to_string();
-                    st.window.set_title(&format!("{} [exited {}]", base, info.code));
+                if let Some(p) = self.model.world.panes.iter_mut().find(|p| p.id == info.pane) {
+                    p.alive = false;
+                    p.exit_code = Some(info.code);
+                    p.attention = true;
+                }
+                if let Some(st) = &self.win {
                     st.window.request_redraw();
                 }
             }
-            ClientMsg::Bell(_session) => {
-                // Bell: nothing visual in v0 (could flash the frame).
-            }
-            ClientMsg::Disconnected(reason) => {
-                if self.client.is_some() {
-                    eprintln!("tadterm: daemon connection closed: {}", reason);
-                    event_loop.exit();
+            ClientMsg::Bell(ev) => {
+                if let Some(p) = self.model.world.panes.iter_mut().find(|p| p.id == ev.pane) {
+                    p.attention = true;
+                }
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
                 }
             }
+            ClientMsg::Disconnected(reason) => {
+                eprintln!("tadterm: daemon connection closed: {}", reason);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn apply_prefix(&mut self, cmd: Option<PrefixCmd>, w: u32, h: u32) {
+        let Some(cmd) = cmd else { return };
+        let focus = self.model.focused();
+        match cmd {
+            PrefixCmd::SplitRight | PrefixCmd::SplitDown => {
+                let near = focus.unwrap_or_else(|| {
+                    self.model.world.panes.iter().map(|p| p.id).min().unwrap_or(0)
+                });
+                if let Some(c) = &self.client {
+                    let dir = if matches!(cmd, PrefixCmd::SplitRight) { "right" } else { "down" };
+                    let _ = c.split(near, dir);
+                }
+            }
+            PrefixCmd::Close => {
+                if let Some(id) = focus {
+                    if let Some(c) = &self.client {
+                        let _ = c.close_pane(id);
+                    }
+                }
+            }
+            PrefixCmd::Focus(dir) => {
+                if let Some(id) = direction_focus(&self.model.world.panes, focus, dir) {
+                    self.model.focus_pane_local(id);
+                    if let Some(c) = &self.client {
+                        let _ = c.focus(id);
+                    }
+                }
+            }
+            PrefixCmd::NextFocus => {
+                if let Some(id) = cycle_focus(&self.model.world.panes, focus) {
+                    self.model.focus_pane_local(id);
+                    if let Some(c) = &self.client {
+                        let _ = c.focus(id);
+                    }
+                }
+            }
+            PrefixCmd::Present => self.model.toggle_present(w, h),
+            PrefixCmd::Center => self.model.center_focused(w, h),
+            PrefixCmd::FitAll => self.model.fit_all(w, h),
+            PrefixCmd::Zoom100 => self.model.zoom_to(w, h, 1.0, None),
+            PrefixCmd::ZoomStep => {
+                let z = next_zoom_step(self.model.camera.zoom, 1);
+                self.model.zoom_to(w, h, z, None);
+            }
+            PrefixCmd::Help => self.model.help = true,
+            PrefixCmd::Cancel => {}
+        }
+    }
+
+    fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        if event.state != ElementState::Pressed {
+            return;
+        }
+        if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+            let ctrl = self.win.as_ref().map(|st| st.mods.control_key()).unwrap_or(false);
+            eprintln!(
+                "keydbg: key={:?} text={:?} ctrl={} prefix={}",
+                event.logical_key, event.text, ctrl, self.model.prefix_pending
+            );
+        }
+        let (w, h) = self.window_size();
+        if self.model.help {
+            self.model.help = false;
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        // Function keys work without the prefix.
+        match &event.logical_key {
+            Key::Named(NamedKey::F1) => {
+                self.model.fit_all(w, h);
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+            Key::Named(NamedKey::F2) => {
+                self.model.toggle_present(w, h);
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if self.model.prefix_pending {
+            self.model.prefix_pending = false;
+            self.apply_prefix(prefix_command(&event.logical_key), w, h);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        let ctrl = self
+            .win
+            .as_ref()
+            .map(|st| st.mods.control_key())
+            .unwrap_or(false);
+        if is_prefix_key(&event.logical_key, ctrl) {
+            self.model.prefix_pending = true;
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        let alt = self.win.as_ref().map(|st| st.mods.alt_key()).unwrap_or(false);
+        if let Some(fid) = self.model.focused() {
+            let app_cursor = self
+                .model
+                .frames
+                .get(&fid)
+                .map(|f| f.app_cursor_keys)
+                .unwrap_or(false);
+            if let Some(bytes) =
+                encode_key(&event.logical_key, event.text.as_deref(), ctrl, alt, app_cursor)
+            {
+                if let Some(c) = &self.client {
+                    let _ = c.input(fid, &bytes);
+                }
+            }
+        }
+        let _ = event_loop;
+    }
+
+    fn on_mouse_press(&mut self, w: u32, h: u32) {
+        if self.model.help {
+            self.model.help = false;
+            return;
+        }
+        let (cx, cy) = self.model.cursor;
+        let view = self.model.view(w, h);
+        let panes = effective_panes(&self.model.world, self.model.preview);
+        let hit = hit_test(&view, &panes, self.model.world.focus, cx as f32, cy as f32);
+        if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+            eprintln!("mousedbg: press at {:.1},{:.1} hit={:?} cpx={} cpy={} cam={:?}", cx, cy, hit, view.cpx(), view.cpy(), view.cam);
+        }
+        let now = Instant::now();
+        match hit {
+            Hit::Hud => {}
+            Hit::Minimap => {
+                let mm = minimap_rect(w, h);
+                let map = minimap_map(&panes, mm);
+                self.model.camera = map.click_camera(
+                    cx as f32,
+                    cy as f32,
+                    w,
+                    h,
+                    self.model.base_cw,
+                    self.model.base_ch,
+                    self.model.camera.zoom,
+                );
+                self.model.mark_camera_dirty();
+            }
+            Hit::Title(id) => {
+                if let Some(c) = &self.client {
+                    if self.model.world.focus != Some(id) {
+                        let _ = c.focus(id);
+                    }
+                }
+                self.model.focus_pane_local(id);
+                if let Some(p) = self.model.pane(id).cloned() {
+                    self.model.drag = Some(Drag {
+                        kind: DragKind::Move { pane: id, ox: p.x, oy: p.y, cols: p.cols, rows: p.rows },
+                        start_px: (cx, cy),
+                        start_cam: self.model.camera,
+                    });
+                    self.model.preview =
+                        Some(PanePreview { pane: id, x: p.x, y: p.y, cols: p.cols, rows: p.rows });
+                }
+            }
+            Hit::Body(id) => {
+                if self.model.world.focus != Some(id) {
+                    if let Some(c) = &self.client {
+                        let _ = c.focus(id);
+                    }
+                    self.model.focus_pane_local(id);
+                } else {
+                    self.model.focus_pane_local(id);
+                }
+            }
+            Hit::EdgeRight(id) | Hit::EdgeBottom(id) | Hit::Corner(id) => {
+                if let Some(c) = &self.client {
+                    if self.model.world.focus != Some(id) {
+                        let _ = c.focus(id);
+                    }
+                }
+                self.model.focus_pane_local(id);
+                if let Some(p) = self.model.pane(id).cloned() {
+                    self.model.drag = Some(Drag {
+                        kind: DragKind::Resize {
+                            pane: id,
+                            ox: p.x,
+                            oy: p.y,
+                            ocols: p.cols,
+                            orows: p.rows,
+                        },
+                        start_px: (cx, cy),
+                        start_cam: self.model.camera,
+                    });
+                    self.model.preview =
+                        Some(PanePreview { pane: id, x: p.x, y: p.y, cols: p.cols, rows: p.rows });
+                }
+            }
+            Hit::Empty => {
+                let dbl = match self.model.last_click {
+                    Some((t, x, y)) => {
+                        now.duration_since(t) <= DOUBLE_CLICK
+                            && (x - cx).abs() < 8.0
+                            && (y - cy).abs() < 8.0
+                    }
+                    None => false,
+                };
+                if dbl {
+                    self.model.last_click = None;
+                    self.model.drag = None;
+                    self.model.preview = None;
+                    self.model.fit_all(w, h);
+                } else {
+                    self.model.last_click = Some((now, cx, cy));
+                    self.model.drag = Some(Drag {
+                        kind: DragKind::Pan,
+                        start_px: (cx, cy),
+                        start_cam: self.model.camera,
+                    });
+                }
+            }
+        }
+    }
+
+    fn on_mouse_release(&mut self) {
+        let Some(drag) = self.model.drag.take() else { return };
+        match drag.kind {
+            DragKind::Move { pane, .. } => {
+                if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+                    eprintln!("mousedbg: release move pane={} preview={:?}", pane, self.model.preview);
+                }
+                if let Some(pv) = self.model.preview.take() {
+                    if let Some(c) = &self.client {
+                        let _ = c.move_pane(pane, pv.x, pv.y);
+                    }
+                }
+            }
+            DragKind::Resize { pane, .. } => {
+                if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+                    eprintln!("mousedbg: release resize pane={} preview={:?}", pane, self.model.preview);
+                }
+                if let Some(pv) = self.model.preview.take() {
+                    if let Some(c) = &self.client {
+                        let _ = c.set_geometry(pane, pv.x, pv.y, pv.cols, pv.rows);
+                    }
+                }
+            }
+            DragKind::Pan => {
+                if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+                    eprintln!("mousedbg: release pan");
+                }
+                // End of gesture: flush the camera immediately.
+                self.model.camera_dirty_at = None;
+                if let Some(c) = &self.client {
+                    let _ = c.camera_set(
+                        self.model.camera.x,
+                        self.model.camera.y,
+                        self.model.camera.zoom,
+                    );
+                }
+            }
+        }
+        self.model.preview = None;
+        if let Some(st) = &self.win {
+            st.window.request_redraw();
+        }
+    }
+
+    fn on_cursor_moved(&mut self, x: f64, y: f64) {
+        self.model.cursor = (x, y);
+        let (w, h) = self.window_size();
+        let Some(drag) = self.model.drag else { return };
+        let (start_x, start_y) = drag.start_px;
+        let view = self.model.view(w, h);
+        let cpx = view.cpx() as f64;
+        let cpy = view.cpy() as f64;
+        let dx = (x - start_x) / cpx;
+        let dy = (y - start_y) / cpy;
+        if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+            let k = match drag.kind { DragKind::Move{..} => "move", DragKind::Resize{..} => "resize", DragKind::Pan => "pan" };
+            eprintln!("mousedbg: move x={:.1} y={:.1} start=({:.1},{:.1}) dx={:.2} dy={:.2} kind={}", x, y, start_x, start_y, dx, dy, k);
+        }
+        match &drag.kind {
+            DragKind::Move { pane, ox, oy, cols, rows } => {
+                let nx = *ox + dx.round() as i32;
+                let ny = *oy + dy.round() as i32;
+                self.model.preview =
+                    Some(PanePreview { pane: *pane, x: nx, y: ny, cols: *cols, rows: *rows });
+            }
+            DragKind::Resize { pane, ox, oy, ocols, orows } => {
+                // ...
+                let nc = (*ocols as f64 + dx).round() as i32;
+                let nr = (*orows as f64 + dy).round() as i32;
+                let cols = nc.max(MIN_COLS as i32).min(u16::MAX as i32) as u16;
+                let rows = nr.max(MIN_ROWS as i32).min(u16::MAX as i32) as u16;
+                self.model.preview =
+                    Some(PanePreview { pane: *pane, x: *ox, y: *oy, cols, rows });
+            }
+            DragKind::Pan => {
+                self.model.camera.x = drag.start_cam.x - dx as f32;
+                self.model.camera.y = drag.start_cam.y - dy as f32;
+                self.model.camera.zoom = drag.start_cam.zoom;
+                self.model.mark_camera_dirty();
+            }
+        }
+        if let Some(st) = &self.win {
+            st.window.request_redraw();
+        }
+    }
+
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let (w, h) = self.window_size();
+        let dy: f32 = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
+        };
+        if dy.abs() < f32::EPSILON {
+            return;
+        }
+        let (ctrl, shift) = self
+            .win
+            .as_ref()
+            .map(|st| (st.mods.control_key(), st.mods.shift_key()))
+            .unwrap_or((false, false));
+        if ctrl {
+            let dir = if dy > 0.0 { 1 } else { -1 };
+            let z = next_zoom_step(self.model.camera.zoom, dir);
+            let (cx, cy) = self.model.cursor;
+            self.model.zoom_to(w, h, z, Some((cx as f32, cy as f32)));
+        } else if shift {
+            self.model.camera.x -= dy * 3.0;
+            self.model.mark_camera_dirty();
+        } else {
+            self.model.camera.y -= dy * 3.0;
+            self.model.mark_camera_dirty();
+        }
+        if let Some(st) = &self.win {
+            st.window.request_redraw();
         }
     }
 }
@@ -146,11 +719,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.win.is_some() {
             return;
         }
-        let fw = (self.pending_frame.cols.max(1) as u32) * self.font.cell_w;
-        let fh = (self.pending_frame.rows.max(1) as u32) * self.font.cell_h;
         let attrs = Window::default_attributes()
-            .with_title(self.title.clone())
-            .with_inner_size(LogicalSize::new(fw.max(64) as f64, fh.max(32) as f64));
+            .with_title(self.model.title.clone())
+            .with_inner_size(LogicalSize::new(1200.0, 800.0));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -180,32 +751,14 @@ impl ApplicationHandler<UserEvent> for App {
         if let (Some(w), Some(h)) = (NonZeroU32::new(fw), NonZeroU32::new(fh)) {
             let _ = surface.resize(w, h);
         }
-        let frame = std::mem::replace(&mut self.pending_frame, Frame {
-            session: String::new(),
-            cols: 0,
-            rows: 0,
-            cursor: [0, 0],
-            cursor_visible: false,
-            title: String::new(),
-            alt: false,
-            app_cursor_keys: false,
-            bracketed_paste: false,
-            seq: 0,
-            scrollback_len: 0,
-            cells: Vec::new(),
-        });
-        let cols = frame.cols;
-        let rows = frame.rows;
         let window_handle = window.clone();
         self.win = Some(WindowState {
             window,
             _context: context,
             surface,
-            frame,
-            cols,
-            rows,
             mods: ModifiersState::empty(),
             surface_size: (fw, fh),
+            size: (fw, fh),
         });
         window_handle.request_redraw();
     }
@@ -216,7 +769,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(c) = &self.client {
@@ -234,15 +792,8 @@ impl ApplicationHandler<UserEvent> for App {
                         st.surface_size = (size.width, size.height);
                     }
                 }
-                let cols = (size.width / self.font.cell_w).clamp(1, u16::MAX as u32) as u16;
-                let rows = (size.height / self.font.cell_h).clamp(1, u16::MAX as u32) as u16;
-                if cols != st.cols || rows != st.rows {
-                    st.cols = cols;
-                    st.rows = rows;
-                    if let Some(c) = &self.client {
-                        let _ = c.resize(cols, rows);
-                    }
-                }
+                st.size = (size.width, size.height);
+                // Window resize only changes viewport/HUD; pane geometry stays.
                 st.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -250,50 +801,60 @@ impl ApplicationHandler<UserEvent> for App {
                     st.mods = modifiers.state();
                 }
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
-                    return;
-                }
-                if let Some(st) = &self.win {
-                    let ctrl = st.mods.control_key();
-                    let alt = st.mods.alt_key();
-                    let app_cursor = st.frame.app_cursor_keys;
-                    let text = event.text.as_deref();
-                    if let Some(bytes) =
-                        encode_key(&event.logical_key, text, ctrl, alt, app_cursor)
-                    {
-                        if let Some(c) = &self.client {
-                            let _ = c.input(&bytes);
+            WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.on_cursor_moved(position.x, position.y);
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                let (w, h) = self.window_size();
+                match state {
+                    ElementState::Pressed => {
+                        self.on_mouse_press(w, h);
+                        if let Some(st) = &self.win {
+                            st.window.request_redraw();
                         }
                     }
+                    ElementState::Released => self.on_mouse_release(),
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.redraw();
-            }
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
+            WindowEvent::RedrawRequested => self.redraw(),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if let Some(t) = self.model.camera_dirty_at {
+            let deadline = t + CAMERA_DEBOUNCE;
+            if now >= deadline {
+                self.model.camera_dirty_at = None;
+                if let Some(c) = &self.client {
+                    let _ = c.camera_set(
+                        self.model.camera.x,
+                        self.model.camera.y,
+                        self.model.camera.zoom,
+                    );
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+            return;
+        }
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 }
 
 /// Run the GUI until the window is closed.
-pub fn run_window(
-    title: String,
-    font: Font,
-    theme: Theme,
-    initial: Frame,
-    client: Option<ClientHandle>,
-    rx: Option<Receiver<ClientMsg>>,
-) -> Result<(), String> {
+pub fn run_window(start: StartState) -> Result<(), String> {
+    let title = start.title.clone();
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
         .map_err(|e| format!("cannot create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(title, font, theme, initial, client, rx, proxy);
+    let mut app = App::new(start, proxy);
+    let _ = title;
     event_loop.run_app(&mut app).map_err(|e| format!("event loop error: {e}"))
 }

@@ -1,6 +1,72 @@
 //! Keyboard encoding: winit logical key + text + modifiers -> PTY bytes.
 
+use crate::layout::Dir;
 use winit::keyboard::{Key, NamedKey};
+
+/// tmux-style prefix commands (the key pressed after Ctrl+B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefixCmd {
+    SplitRight,
+    SplitDown,
+    Close,
+    Focus(Dir),
+    NextFocus,
+    Present,
+    Center,
+    FitAll,
+    Zoom100,
+    ZoomStep,
+    Help,
+    Cancel,
+}
+
+/// Is this key press the canvas prefix (Ctrl+B)? It is consumed and never
+/// sent to the PTY.
+pub fn is_prefix_key(logical: &Key, ctrl: bool) -> bool {
+    match logical {
+        Key::Character(s) => ctrl && s.eq_ignore_ascii_case("b"),
+        _ => false,
+    }
+}
+
+/// Map the key pressed while `prefix_pending` to a canvas command.
+pub fn prefix_command(logical: &Key) -> Option<PrefixCmd> {
+    match logical {
+        Key::Named(NamedKey::Tab) => Some(PrefixCmd::NextFocus),
+        Key::Named(NamedKey::Escape) => Some(PrefixCmd::Cancel),
+        Key::Named(NamedKey::ArrowLeft) => Some(PrefixCmd::Focus(Dir::Left)),
+        Key::Named(NamedKey::ArrowRight) => Some(PrefixCmd::Focus(Dir::Right)),
+        Key::Named(NamedKey::ArrowUp) => Some(PrefixCmd::Focus(Dir::Up)),
+        Key::Named(NamedKey::ArrowDown) => Some(PrefixCmd::Focus(Dir::Down)),
+        Key::Named(NamedKey::Space) => Some(PrefixCmd::ZoomStep),
+        Key::Character(s) => {
+            let mut ch = s.chars();
+            let c = ch.next()?;
+            if ch.next().is_some() {
+                // Multi-char text (IME/paste) is not a prefix command.
+                return None;
+            }
+            match c.to_ascii_lowercase() {
+                'n' | '|' => Some(PrefixCmd::SplitRight),
+                'd' | '-' => Some(PrefixCmd::SplitDown),
+                'x' => Some(PrefixCmd::Close),
+                'h' => Some(PrefixCmd::Focus(Dir::Left)),
+                'j' => Some(PrefixCmd::Focus(Dir::Down)),
+                'k' => Some(PrefixCmd::Focus(Dir::Up)),
+                'l' => Some(PrefixCmd::Focus(Dir::Right)),
+                'o' => Some(PrefixCmd::NextFocus),
+                'z' => Some(PrefixCmd::Present),
+                'c' => Some(PrefixCmd::Center),
+                'm' => Some(PrefixCmd::FitAll),
+                '0' => Some(PrefixCmd::Zoom100),
+                ' ' => Some(PrefixCmd::ZoomStep),
+                '?' => Some(PrefixCmd::Help),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
 
 /// Encode a key press into the bytes that should be written to the PTY.
 ///
@@ -246,6 +312,37 @@ mod tests {
             v.extend_from_slice("б".as_bytes());
             v
         });
+    }
+
+    #[test]
+    fn prefix_key_and_commands() {
+        assert!(is_prefix_key(&chr("b"), true));
+        assert!(is_prefix_key(&chr("B"), true));
+        assert!(!is_prefix_key(&chr("b"), false));
+        assert!(!is_prefix_key(&named(NamedKey::Escape), true));
+        let cmd = |k: Key| prefix_command(&k).unwrap();
+        assert_eq!(cmd(chr("n")), PrefixCmd::SplitRight);
+        assert_eq!(cmd(chr("|")), PrefixCmd::SplitRight);
+        assert_eq!(cmd(chr("d")), PrefixCmd::SplitDown);
+        assert_eq!(cmd(chr("-")), PrefixCmd::SplitDown);
+        assert_eq!(cmd(chr("x")), PrefixCmd::Close);
+        assert_eq!(cmd(chr("h")), PrefixCmd::Focus(Dir::Left));
+        assert_eq!(cmd(chr("j")), PrefixCmd::Focus(Dir::Down));
+        assert_eq!(cmd(chr("k")), PrefixCmd::Focus(Dir::Up));
+        assert_eq!(cmd(chr("l")), PrefixCmd::Focus(Dir::Right));
+        assert_eq!(cmd(chr("o")), PrefixCmd::NextFocus);
+        assert_eq!(cmd(named(NamedKey::Tab)), PrefixCmd::NextFocus);
+        assert_eq!(cmd(chr("z")), PrefixCmd::Present);
+        assert_eq!(cmd(chr("c")), PrefixCmd::Center);
+        assert_eq!(cmd(chr("m")), PrefixCmd::FitAll);
+        assert_eq!(cmd(chr("0")), PrefixCmd::Zoom100);
+        assert_eq!(cmd(chr(" ")), PrefixCmd::ZoomStep);
+        assert_eq!(cmd(chr("?")), PrefixCmd::Help);
+        assert_eq!(cmd(named(NamedKey::Escape)), PrefixCmd::Cancel);
+        assert_eq!(cmd(named(NamedKey::ArrowLeft)), PrefixCmd::Focus(Dir::Left));
+        assert_eq!(cmd(named(NamedKey::ArrowDown)), PrefixCmd::Focus(Dir::Down));
+        assert_eq!(prefix_command(&chr("q")), None);
+        assert_eq!(prefix_command(&chr("ab")), None);
     }
 
     #[test]

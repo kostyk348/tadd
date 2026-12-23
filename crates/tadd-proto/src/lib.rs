@@ -7,24 +7,45 @@
 //! Response: `{"id": 1, "ok": true, "data": {...}}` or `{"id":1,"ok":false,"error":"..."}`
 //! Event:    `{"event": "frame", "data": {...}}` (no `id` field)
 //!
-//! Methods (v0):
-//!   ping            -> {"pong": true, "version": 1}
-//!   session.list    -> {"sessions": [SessionInfo]}
-//!   session.new     (NewSessionParams) -> NewSessionResult
-//!   session.kill    (SessionRef) -> {}
-//!   attach          (AttachParams) -> AttachResult  (registers the connection for frame/exit/bell events)
-//!   detach          (SessionRef) -> {}
-//!   input           (InputParams) -> {}
-//!   resize          (ResizeParams) -> {"frame": Frame}
-//!   snapshot        (SnapshotParams) -> Snapshot
-//!   wait            (WaitParams) -> WaitResult
-//!   signal          (SignalParams) -> {}
-//! Events: "frame" (Frame), "exit" (ExitInfo), "bell" (SessionRef)
+//! Methods (v2, S1):
+//!   ping                         -> {"pong": true, "version": 2}
+//!   session.list                 -> {"sessions": [SessionInfo]}   (per-session summary of pane 0)
+//!   session.new                  (NewSessionParams) -> NewSessionResult
+//!   session.kill                 (SessionRef) -> {}
+//!   attach                       (AttachParams) -> AttachResult {frame (pane 0), world}
+//!      registers the connection for frame/layout/stats/exit/bell events of the session
+//!   detach                       (SessionRef) -> {}
+//!   input                        (InputParams {session, pane?, data}) -> {}
+//!   resize                       (ResizeParams {session, pane?, cols, rows}) -> {"frame": Frame}
+//!      (resizes the pane's PTY + screen; pane defaults to 0)
+//!   snapshot                     (SnapshotParams {session, pane?, scrollback}) -> Snapshot
+//!   wait                         (WaitParams {session, pane?, contains?, idle_ms?, timeout_ms}) -> WaitResult
+//!   signal                       (SignalParams {session, pane?, signal}) -> {}
+//!   world.get                    (SessionRef) -> World
+//!   camera.set                   (CameraSetParams) -> World
+//!   pane.new                     (PaneNewParams {session, x?,y?,cols?,rows?,shell?,cwd?,argv?,env?,near?,dir?,focus?}) -> PaneNewResult {pane, world}
+//!   pane.set_geometry            (PaneGeometryParams {session, pane, x, y, cols, rows}) -> World
+//!   pane.move                    (PaneMoveParams {session, pane, x, y}) -> World
+//!   pane.close                   (PaneRef) -> World
+//!   pane.focus                   (PaneRef) -> World  (also clears the pane's attention flag)
+//!   split                        (SplitParams {session, near, dir, cols?, rows?, shell?, cwd?, argv?}) -> PaneNewResult
+//!   bookmark.add                 (BookmarkAddParams) -> World
+//!   bookmark.remove              (BookmarkRemoveParams) -> World
+//!
+//! Events:
+//!   "frame"  (Frame: session, pane, cells, cursor, title, modes, seq)
+//!   "layout" (World: panes geometry/state, camera, focus, bookmarks)
+//!   "stats"  (Stats: per-pane cpu_pct, system cpu_pct, mem_used_mb, mem_total_mb)
+//!   "exit"   (ExitInfo {session, pane, code})
+//!   "bell"   (PaneEvent {session, pane})
+//!
+//! v0/v1 compatibility: all pane fields default to pane 0; `attach` no longer
+//! resizes a pane from the client window (canvas geometry is authoritative).
 
 use serde::{Deserialize, Serialize};
 use tadd_vt::{Color, Screen};
 
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------- envelopes
 
@@ -117,10 +138,13 @@ impl CellDto {
     }
 }
 
-/// Full screen image pushed to attached clients.
+/// Full screen image of one pane.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Frame {
     pub session: String,
+    /// Pane id inside the session (0 for the first/S0 pane).
+    #[serde(default)]
+    pub pane: u32,
     pub cols: u16,
     pub rows: u16,
     /// [row, col]
@@ -137,10 +161,16 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Build a frame for pane 0 (S0 compatibility).
     pub fn from_screen(session: &str, s: &Screen, seq: u64) -> Self {
+        Frame::from_screen_pane(session, 0, s, seq)
+    }
+
+    pub fn from_screen_pane(session: &str, pane: u32, s: &Screen, seq: u64) -> Self {
         let (cr, cc) = s.cursor();
         Frame {
             session: session.to_string(),
+            pane,
             cols: s.cols() as u16,
             rows: s.rows() as u16,
             cursor: [cr as u16, cc as u16],
@@ -201,11 +231,89 @@ pub fn line_to_dto(line: &[tadd_vt::Cell]) -> Vec<CellDto> {
     line.iter().map(CellDto::from_cell).collect()
 }
 
+// ---------------------------------------------------------------- world (S1)
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// World top-left corner of the viewport, in cells (fractional).
+    pub x: f32,
+    pub y: f32,
+    /// 1.0 = one world cell is one screen-font cell.
+    pub zoom: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera { x: 0.0, y: 0.0, zoom: 1.0 }
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Bookmark {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+/// One pane on the session's canvas. Coordinates/sizes are in cells.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneInfo {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub cols: u16,
+    pub rows: u16,
+    pub title: String,
+    pub shell: String,
+    pub cwd: Option<String>,
+    pub argv: Option<Vec<String>>,
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+    /// Set on bell / non-zero exit; cleared by `pane.focus`.
+    pub attention: bool,
+    pub cpu_pct: f32,
+}
+
+/// The session's canvas state (pushed as the `layout` event).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct World {
+    pub session: String,
+    pub panes: Vec<PaneInfo>,
+    pub camera: Camera,
+    pub focus: Option<u32>,
+    pub bookmarks: Vec<Bookmark>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneStat {
+    pub pane: u32,
+    pub cpu_pct: f32,
+}
+
+/// System + per-pane vitals (pushed as the `stats` event ~2 Hz).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Stats {
+    pub session: String,
+    pub panes: Vec<PaneStat>,
+    /// Whole-system CPU usage, 0..=100 * ncores (load-style, may exceed 100).
+    pub cpu_pct: f32,
+    pub mem_used_mb: u64,
+    pub mem_total_mb: u64,
+}
+
 // ---------------------------------------------------------------- params
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SessionRef {
     pub session: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneRef {
+    pub session: String,
+    #[serde(default)]
+    pub pane: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -217,6 +325,8 @@ pub struct SessionInfo {
     pub pid: i32,
     pub shell: String,
     pub title: String,
+    #[serde(default)]
+    pub panes: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -246,18 +356,24 @@ pub struct NewSessionResult {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AttachParams {
     pub session: String,
+    #[serde(default)]
     pub cols: u16,
+    #[serde(default)]
     pub rows: u16,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct AttachResult {
     pub frame: Frame,
+    #[serde(default)]
+    pub world: Option<World>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct InputParams {
     pub session: String,
+    #[serde(default)]
+    pub pane: u32,
     /// Raw bytes to write to the PTY.
     pub data: Vec<u8>,
 }
@@ -265,6 +381,8 @@ pub struct InputParams {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ResizeParams {
     pub session: String,
+    #[serde(default)]
+    pub pane: u32,
     pub cols: u16,
     pub rows: u16,
 }
@@ -273,12 +391,16 @@ pub struct ResizeParams {
 pub struct SnapshotParams {
     pub session: String,
     #[serde(default)]
+    pub pane: u32,
+    #[serde(default)]
     pub scrollback: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WaitParams {
     pub session: String,
+    #[serde(default)]
+    pub pane: u32,
     /// Wait until the screen text contains this substring (plain text search).
     #[serde(default)]
     pub contains: Option<String>,
@@ -299,6 +421,8 @@ pub struct WaitResult {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SignalParams {
     pub session: String,
+    #[serde(default)]
+    pub pane: u32,
     /// "int" | "term" | "kill" | "hup"
     pub signal: String,
 }
@@ -306,5 +430,110 @@ pub struct SignalParams {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ExitInfo {
     pub session: String,
+    #[serde(default)]
+    pub pane: u32,
     pub code: i32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneEvent {
+    pub session: String,
+    pub pane: u32,
+}
+
+// ---------------------------------------------------------------- pane/world ops
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct PaneNewParams {
+    pub session: String,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Create next to this pane (split) when x/y are not given.
+    #[serde(default)]
+    pub near: Option<u32>,
+    /// "right" (default) | "down"
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// Make the new pane focused (default true).
+    #[serde(default)]
+    pub focus: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneNewResult {
+    pub pane: u32,
+    pub world: World,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneGeometryParams {
+    pub session: String,
+    pub pane: u32,
+    pub x: i32,
+    pub y: i32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneMoveParams {
+    pub session: String,
+    pub pane: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct CameraSetParams {
+    pub session: String,
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BookmarkAddParams {
+    pub session: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BookmarkRemoveParams {
+    pub session: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SplitParams {
+    pub session: String,
+    pub near: u32,
+    /// "right" | "down"
+    pub dir: String,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
 }

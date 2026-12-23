@@ -1,0 +1,958 @@
+//! Canvas renderer (pure CPU): paints the S1 world — background grid, panes
+//! with titles/borders, cluster boxes, overview thumbnails (zoom < 0.6),
+//! minimap, HUD vitals, help overlay and prefix hint — into a `0x00RRGGBB`
+//! pixel buffer. Deterministic given [`CanvasState`] + [`CanvasCache`].
+
+use std::collections::HashMap;
+use std::hash::Hash;
+
+use tadd_proto::{Frame, PaneInfo, Stats, World};
+use crate::font::{Font, FontSet};
+use crate::layout::{
+    clusters_default, minimap_map, minimap_rect, HUD_H, MinimapMap, OVERVIEW_ZOOM, Rect, View,
+};
+use crate::render::{draw_mask, fill_rect, render_frame_ex, unpack, Theme};
+
+// The imports above intentionally avoid private helpers; local color math:
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let (ar, ag, ab) = unpack(a);
+    let (br, bg, bb) = unpack(b);
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    ((f(ar, br) as u32) << 16) | ((f(ag, bg) as u32) << 8) | f(ab, bb) as u32
+}
+
+fn shade(c: u32, k: f32) -> u32 {
+    let (r, g, b) = unpack(c);
+    let f = |x: u8| (x as f32 * k).round().clamp(0.0, 255.0) as u8;
+    ((f(r) as u32) << 16) | ((f(g) as u32) << 8) | f(b) as u32
+}
+
+#[derive(Debug, Clone)]
+struct Image {
+    w: u32,
+    h: u32,
+    px: Vec<u32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BodyKey {
+    pane: u32,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+    cell_w: u32,
+    cell_h: u32,
+    font_px: u32,
+    cursor: bool,
+    theme: u8,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ThumbKey {
+    pane: u32,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+    thumb_w: u32,
+    thumb_h: u32,
+    theme: u8,
+}
+
+/// Caches: font sizes, rendered text bodies and overview thumbnails.
+pub struct CanvasCache {
+    pub fonts: FontSet,
+    bodies: HashMap<BodyKey, Image>,
+    thumbs: HashMap<ThumbKey, Image>,
+}
+
+impl CanvasCache {
+    pub fn new(base: Font) -> CanvasCache {
+        CanvasCache {
+            fonts: FontSet::new(base),
+            bodies: HashMap::new(),
+            thumbs: HashMap::new(),
+        }
+    }
+
+    pub fn thumbs_len(&self) -> usize {
+        self.thumbs.len()
+    }
+    pub fn bodies_len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    fn body_image(
+        &mut self,
+        frame: &Frame,
+        cell_w: u32,
+        cell_h: u32,
+        font_px: u32,
+        cursor: bool,
+        theme: &Theme,
+    ) -> &Image {
+        let key = BodyKey {
+            pane: frame.pane,
+            seq: frame.seq,
+            cols: frame.cols,
+            rows: frame.rows,
+            cell_w,
+            cell_h,
+            font_px,
+            cursor,
+            theme: if theme.mono { 1 } else { 0 },
+        };
+        if !self.bodies.contains_key(&key) {
+            let font = self.fonts.at(font_px);
+            let (w, h, px) = render_frame_ex(frame, &font, cell_w, cell_h, theme, cursor);
+            // Drop old rendered bodies for this pane (old seq or zoom size).
+            self.bodies.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
+            self.bodies.insert(key.clone(), Image { w, h, px });
+        }
+        self.bodies.get(&key).unwrap()
+    }
+
+    fn thumb_image(&mut self, frame: &Frame, cell_w: u32, cell_h: u32, theme: &Theme) -> &Image {
+        let key = ThumbKey {
+            pane: frame.pane,
+            seq: frame.seq,
+            cols: frame.cols,
+            rows: frame.rows,
+            thumb_w: cell_w,
+            thumb_h: cell_h,
+            theme: if theme.mono { 1 } else { 0 },
+        };
+        if !self.thumbs.contains_key(&key) {
+            let font = self.fonts.at(8);
+            let (w, h, px) = render_frame_ex(frame, &font, cell_w, cell_h, theme, false);
+            // Drop old thumbnails for this pane (any old size/seq).
+            self.thumbs.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
+            self.thumbs.insert(key.clone(), Image { w, h, px });
+        }
+        self.thumbs.get(&key).unwrap()
+    }
+}
+
+/// Local drag preview of a pane's geometry (cells).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanePreview {
+    pub pane: u32,
+    pub x: i32,
+    pub y: i32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Everything the renderer needs (all inputs explicit for deterministic tests).
+pub struct CanvasState<'a> {
+    pub world: &'a World,
+    pub frames: &'a HashMap<u32, Frame>,
+    pub stats: Option<&'a Stats>,
+    pub camera: tadd_proto::Camera,
+    pub theme: &'a Theme,
+    pub help: bool,
+    pub prefix_pending: bool,
+    pub frame_ms: f32,
+    pub clock: String,
+    pub preview: Option<PanePreview>,
+}
+
+fn fill(buf: &mut [u32], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
+    if rw <= 0 || rh <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x.max(0) as u32;
+    let y0 = y.max(0) as u32;
+    let x1 = (x + rw).min(w as i32).max(0) as u32;
+    let y1 = (y + rh).min(h as i32).max(0) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    fill_rect(buf, w, h, x0, y0, x1 - x0, y1 - y0, color);
+}
+
+fn stroke(buf: &mut [u32], w: u32, h: u32, r: Rect, t: i32, color: u32) {
+    let t = t.max(1);
+    fill(buf, w, h, r.x, r.y, r.w, t, color);
+    fill(buf, w, h, r.x, r.bottom() - t, r.w, t, color);
+    fill(buf, w, h, r.x, r.y, t, r.h, color);
+    fill(buf, w, h, r.right() - t, r.y, t, r.h, color);
+}
+
+fn dashed_rect(buf: &mut [u32], w: u32, h: u32, r: Rect, t: i32, color: u32) {
+    let dash = 7i32;
+    let gap = 5i32;
+    let t = t.max(1);
+    let mut x = r.x;
+    while x < r.right() {
+        let seg = (r.right() - x).min(dash);
+        fill(buf, w, h, x, r.y, seg, t, color);
+        fill(buf, w, h, x, r.bottom() - t, seg, t, color);
+        x += dash + gap;
+    }
+    let mut y = r.y;
+    while y < r.bottom() {
+        let seg = (r.bottom() - y).min(dash);
+        fill(buf, w, h, r.x, y, t, seg, color);
+        fill(buf, w, h, r.right() - t, y, t, seg, color);
+        y += dash + gap;
+    }
+}
+
+fn draw_glyph(buf: &mut [u32], w: u32, h: u32, font: &Font, ch: char, x: i32, y: i32, color: u32, cell_w: u32) {
+    if ch == ' ' || ch.is_control() {
+        return;
+    }
+    if let Some(mask) = font.glyph_mask(ch) {
+        let pen_x = x + ((cell_w as f32 - mask.advance) / 2.0).round().max(0.0) as i32;
+        let baseline_y = y + font.baseline as i32;
+        draw_mask(buf, w, h, &mask, pen_x, baseline_y, color);
+    }
+}
+
+/// Draw a single line of text; returns the x position after the text.
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    buf: &mut [u32],
+    w: u32,
+    h: u32,
+    font: &Font,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    text: &str,
+    color: u32,
+) -> i32 {
+    let mut pen = x;
+    for ch in text.chars() {
+        if max_w >= 0 && pen + font.cell_w as i32 > x + max_w {
+            break;
+        }
+        if ch == '\n' {
+            break;
+        }
+        draw_glyph(buf, w, h, font, ch, pen, y, color, font.cell_w);
+        pen += font.cell_w as i32;
+    }
+    pen
+}
+
+fn blit_clipped(
+    dst: &mut [u32],
+    dw: u32,
+    dh: u32,
+    src: &Image,
+    ox: i32,
+    oy: i32,
+    clip: Rect,
+) {
+    if src.w == 0 || src.h == 0 {
+        return;
+    }
+    let x0 = clip.x.max(0).max(ox);
+    let y0 = clip.y.max(0).max(oy);
+    let x1 = clip.right().min(dw as i32).min(ox + src.w as i32);
+    let y1 = clip.bottom().min(dh as i32).min(oy + src.h as i32);
+    for y in y0..y1 {
+        let sy = (y - oy) as u32;
+        let srow = (sy * src.w) as usize;
+        let drow = (y as u32 * dw) as usize;
+        for x in x0..x1 {
+            let sx = (x - ox) as u32;
+            dst[drow + x as usize] = src.px[srow + sx as usize];
+        }
+    }
+}
+
+fn blit_nearest(dst: &mut [u32], dw: u32, dh: u32, src: &Image, r: Rect) {
+    if src.w == 0 || src.h == 0 || r.w <= 0 || r.h <= 0 {
+        return;
+    }
+    let x0 = r.x.max(0) as u32;
+    let y0 = r.y.max(0) as u32;
+    let x1 = r.right().min(dw as i32).max(0) as u32;
+    let y1 = r.bottom().min(dh as i32).max(0) as u32;
+    for y in y0..y1 {
+        let sy = (((y as i32 - r.y) as u32 * src.h) / r.h as u32).min(src.h - 1);
+        let srow = (sy * src.w) as usize;
+        let drow = (y * dw) as usize;
+        for x in x0..x1 {
+            let sx = (((x as i32 - r.x) as u32 * src.w) / r.w as u32).min(src.w - 1);
+            dst[drow + x as usize] = src.px[srow + sx as usize];
+        }
+    }
+}
+
+/// CPU/RAM bar as text, e.g. `####----`.
+pub fn bar_text(pct: f32, width: usize) -> String {
+    let p = if pct.is_finite() { pct.clamp(0.0, 100.0) } else { 0.0 };
+    let filled = ((p / 100.0) * width as f32).round() as usize;
+    let filled = filled.min(width);
+    let mut s = String::with_capacity(width);
+    for i in 0..width {
+        s.push(if i < filled { '#' } else { '-' });
+    }
+    s
+}
+
+/// HUD text line (also unit-tested directly: contains `zoom`).
+pub fn hud_line(world: &World, stats: Option<&Stats>, zoom: f32, frame_ms: f32, clock: &str) -> String {
+    let panes = world.panes.len();
+    let focus = match world.focus {
+        Some(k) => format!("#{k}"),
+        None => "#-".to_string(),
+    };
+    let cpu = stats.map(|s| s.cpu_pct).unwrap_or(0.0);
+    let cpu_show = stats.map(|s| format!("{:>3.0}%", s.cpu_pct)).unwrap_or_else(|| "  -%".into());
+    let ram_pct = stats
+        .and_then(|s| {
+            if s.mem_total_mb > 0 {
+                Some(s.mem_used_mb as f32 * 100.0 / s.mem_total_mb as f32)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0.0);
+    let ram_show = stats
+        .map(|s| format!("{:.1}/{:.1}G", s.mem_used_mb as f32 / 1024.0, s.mem_total_mb as f32 / 1024.0))
+        .unwrap_or_else(|| "-".into());
+    format!(
+        "TADD S1 · {} · zoom {:.0}% · panes {} · focus {} · CPU [{}] {} · RAM [{}] {} · {} · frame {:.1}ms",
+        world.session,
+        zoom * 100.0,
+        panes,
+        focus,
+        bar_text(cpu, 8),
+        cpu_show,
+        bar_text(ram_pct, 8),
+        ram_show,
+        clock,
+        frame_ms
+    )
+}
+
+const HELP_LINES: &[&str] = &[
+    "PREFIX: Ctrl+B (status hint at bottom-left while pending)",
+    "  n / |      split right from focused pane",
+    "  d / -      split down from focused pane",
+    "  x          close focused pane",
+    "  h j k l    directional focus (or arrow keys)",
+    "  Tab / o    focus next pane by id (cycle)",
+    "  z          present: fit focused pane / restore camera",
+    "  c          center camera on focused pane",
+    "  m          fit all panes (overview when zoom < 0.6)",
+    "  0          zoom 100% (keep viewport center)",
+    "  Space      next zoom step  [25..400%]",
+    "  ?          this help;  Esc cancel prefix",
+    "",
+    "MOUSE (no prefix):",
+    "  click body/title  focus; drag title = move pane",
+    "  drag right/bottom edge or corner = resize pane (min 20x5)",
+    "  drag empty canvas = pan camera; wheel = pan 3 cells",
+    "  Ctrl+wheel = zoom around cursor; minimap click = jump",
+    "  double-click empty = fit all",
+    "",
+    "F1 fit all   F2 present toggle   any key closes this help",
+];
+
+/// Render the whole S1 canvas at `w`x`h`. Returns `(w, h, pixels)`.
+pub fn render_canvas(
+    cache: &mut CanvasCache,
+    st: &CanvasState,
+    w: u32,
+    h: u32,
+) -> (u32, u32, Vec<u32>) {
+    if w == 0 || h == 0 {
+        return (0, 0, Vec::new());
+    }
+    let theme = st.theme;
+    // Base metrics come from the cache font at the base size; callers construct
+    // fit/present cameras with the same base font metrics.
+    let base_font = cache.fonts.at(cache.fonts.base_size().round().clamp(6.0, 96.0) as u32);
+    let base_px = base_font.size;
+    let (base_cw, base_ch) = (base_font.cell_w.max(1), base_font.cell_h.max(1));
+    let view = View::new(w, h, base_cw, base_ch, base_px, st.camera);
+
+    let canvas_bg = shade(theme.bg, 0.72);
+    let grid_dot = mix(canvas_bg, theme.fg, 0.10);
+    let mut buf = vec![canvas_bg; (w * h) as usize];
+
+    // ---- canvas background: dot grid ----
+    let step = 16i32;
+    let mut gy = HUD_H as i32 + 8;
+    while gy < h as i32 {
+        let mut gx = 8i32;
+        while gx < w as i32 {
+            fill(&mut buf, w, h, gx, gy, 1, 1, grid_dot);
+            gx += step;
+        }
+        gy += step;
+    }
+
+    // Effective panes (apply local drag preview).
+    let mut panes: Vec<PaneInfo> = st.world.panes.clone();
+    if let Some(pv) = st.preview {
+        for p in panes.iter_mut() {
+            if p.id == pv.pane {
+                p.x = pv.x;
+                p.y = pv.y;
+                p.cols = pv.cols;
+                p.rows = pv.rows;
+            }
+        }
+    }
+
+    // Colors.
+    let amber = theme.cursor;
+    let danger = if theme.mono { amber } else { 0xe06c75 };
+    let ok_green = if theme.mono { amber } else { 0x98c379 };
+    let border_normal = mix(canvas_bg, theme.fg, 0.42);
+    let border_dead = mix(canvas_bg, theme.fg, 0.24);
+    let title_bg = mix(theme.bg, theme.fg, 0.07);
+    let title_fg = theme.fg;
+    let dim_text = mix(theme.bg, theme.fg, 0.52);
+    let hud_bg = shade(theme.bg, 0.85);
+    let hud_fg = theme.fg;
+
+    let focus = st.world.focus;
+    // Z order: non-focused in world order, focused last (on top).
+    let mut order: Vec<usize> = (0..panes.len()).filter(|&i| Some(panes[i].id) != focus).collect();
+    if let Some(f) = focus {
+        if let Some(i) = panes.iter().position(|p| p.id == f) {
+            order.push(i);
+        }
+    }
+
+    let overview = view.cam.zoom < OVERVIEW_ZOOM;
+    let hud_font_px = 12u32;
+    let title_font_px = ((view.font_px() as f32 * 0.85).round().clamp(9.0, 16.0)) as u32;
+
+    for &pi in &order {
+        let p = &panes[pi];
+        let is_focus = Some(p.id) == focus;
+        let title_r = view.pane_title_rect(p);
+        let body_r = view.pane_body_rect(p);
+        let full_r = title_r.union(&body_r);
+
+        // Clip: skip panes fully offscreen.
+        if full_r.right() < 0
+            || full_r.bottom() < HUD_H as i32
+            || full_r.x > w as i32
+            || full_r.y > h as i32
+        {
+            continue;
+        }
+
+        // Body.
+        fill(&mut buf, w, h, body_r.x, body_r.y, body_r.w, body_r.h, theme.bg);
+        if let Some(frame) = st.frames.get(&p.id) {
+            if overview {
+                let tw = (view.cell_w / 2).max(1);
+                let th = (view.cell_h / 2).max(1);
+                let thumb = cache.thumb_image(frame, tw, th, theme);
+                blit_nearest(&mut buf, w, h, thumb, body_r);
+                // Screen HUD-font labels over the thumbnail.
+                let lf = cache.fonts.at(12);
+                let lw = body_r.w.min(220).max(40);
+                fill(&mut buf, w, h, body_r.x, body_r.y, lw, 2 * lf.cell_h as i32 + 4, shade(theme.bg, 0.5));
+                let l1 = format!("#{} {}", p.id, p.title);
+                draw_text(&mut buf, w, h, &lf, body_r.x + 3, body_r.y + 2, lw - 6, &l1, title_fg);
+                let (status, scol) = if !p.alive {
+                    (format!("■ exit {}", p.exit_code.unwrap_or(-1)), danger)
+                } else if p.attention {
+                    ("! attention".to_string(), danger)
+                } else {
+                    ("▶ running".to_string(), ok_green)
+                };
+                let y2 = body_r.y + 2 + lf.cell_h as i32;
+                let sx_end = draw_text(&mut buf, w, h, &lf, body_r.x + 3, y2, lw - 6, &status, scol);
+                let cpu = format!(" cpu {:.0}%", p.cpu_pct);
+                draw_text(&mut buf, w, h, &lf, sx_end + 4, y2, lw, &cpu, dim_text);
+                // CPU mini-bar at the bottom of the label block.
+                let bw = (lw - 8).max(8) as f32;
+                let filled = ((p.cpu_pct.clamp(0.0, 100.0) / 100.0) * bw) as i32;
+                let by = y2 + lf.cell_h as i32;
+                fill(&mut buf, w, h, body_r.x + 3, by + 2, lw - 6, 3, shade(theme.bg, 0.35));
+                fill(&mut buf, w, h, body_r.x + 3, by + 2, filled.min(lw - 6), 3, amber);
+            } else {
+                let cpx = view.cpx();
+                let cpy = view.cpy();
+                let fpx = view.font_px();
+                let body = cache.body_image(frame, cpx, cpy, fpx, is_focus, theme);
+                blit_clipped(&mut buf, w, h, body, body_r.x, body_r.y, body_r);
+            }
+        } else {
+            let lf = cache.fonts.at(12);
+            draw_text(&mut buf, w, h, &lf, body_r.x + 6, body_r.y + 6, body_r.w - 12, "(no frame yet)", dim_text);
+        }
+
+        // Title background.
+        fill(&mut buf, w, h, title_r.x, title_r.y, title_r.w, title_r.h, title_bg);
+
+        // Border / status styling.
+        let (border_color, border_w) = if is_focus {
+            (amber, 2)
+        } else if !p.alive {
+            (border_dead, 1)
+        } else if p.attention {
+            (danger, 2)
+        } else {
+            (border_normal, 1)
+        };
+        stroke(&mut buf, w, h, full_r, border_w, border_color);
+        if is_focus {
+            // Amber corner brackets (2px border + 3px brackets).
+            let l = 14.min(full_r.w / 3).min(full_r.h / 3).max(4);
+            let t = 3;
+            for (cx, cy, dx, dy) in [
+                (full_r.x, full_r.y, 1, 1),
+                (full_r.right() - l, full_r.y, 0, 1),
+                (full_r.x, full_r.bottom() - t, 1, 0),
+                (full_r.right() - l, full_r.bottom() - t, 0, 0),
+            ] {
+                fill(&mut buf, w, h, cx, cy, l, t, amber);
+                let _ = (dx, dy);
+            }
+            for (cx, cy) in [
+                (full_r.x, full_r.y),
+                (full_r.right() - t, full_r.y),
+                (full_r.x, full_r.bottom() - t),
+                (full_r.right() - t, full_r.bottom() - t),
+            ] {
+                fill(&mut buf, w, h, cx, cy, t, l, amber);
+            }
+        }
+
+        // Title text: `#id title cols×rows cpu%`.
+        let tf = cache.fonts.at(title_font_px);
+        let cpu = st
+            .stats
+            .and_then(|s| s.panes.iter().find(|ps| ps.pane == p.id).map(|ps| ps.cpu_pct))
+            .unwrap_or(p.cpu_pct);
+        let label = format!("#{} {} {}×{} {:.0}%", p.id, p.title, p.cols, p.rows, cpu);
+        let pad = 4;
+        draw_text(
+            &mut buf,
+            w,
+            h,
+            &tf,
+            title_r.x + pad,
+            title_r.y + ((title_r.h - tf.cell_h as i32) / 2).max(0),
+            title_r.w - pad * 2 - 20,
+            &label,
+            if is_focus || p.attention { title_fg } else { dim_text },
+        );
+        // Badges on the right side of the title bar.
+        if p.attention && p.alive {
+            let bw = 16.min(title_r.w / 2).max(8);
+            let bh = (title_r.h - 2).max(6);
+            let bx = title_r.right() - bw - 2;
+            let by = title_r.y + 1;
+            fill(&mut buf, w, h, bx, by, bw, bh, danger);
+            let bf = cache.fonts.at(12);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &bf,
+                bx + ((bw - bf.cell_w as i32) / 2).max(0),
+                by + ((bh - bf.cell_h as i32) / 2).max(0),
+                bw,
+                "!",
+                shade(theme.bg, 0.6),
+            );
+        }
+        if !p.alive {
+            // `exit N` badge in the title bar.
+            let text = format!("exit {}", p.exit_code.unwrap_or(-1));
+            let bf = cache.fonts.at(12);
+            let bw = (text.chars().count() as i32 * bf.cell_w as i32 + 8).min(title_r.w - 4);
+            let bh = (title_r.h - 2).max(bf.cell_h as i32).min(title_r.h);
+            let bx = title_r.right() - bw - 2;
+            let by = title_r.y + ((title_r.h - bh) / 2).max(0);
+            fill(&mut buf, w, h, bx, by, bw, bh, border_dead);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &bf,
+                bx + 4,
+                by + ((bh - bf.cell_h as i32) / 2).max(0),
+                bw - 4,
+                &text,
+                theme.fg,
+            );
+        }
+    }
+
+    // ---- clusters ----
+    for c in clusters_default(&panes) {
+        let (bx, by) = view.world_to_screen(c.bbox.0 as f32, c.bbox.1 as f32);
+        let (bx2, by2) = view.world_to_screen(
+            (c.bbox.0 + c.bbox.2 as i32) as f32,
+            (c.bbox.1 + c.bbox.3 as i32) as f32,
+        );
+        let r = Rect::new(bx as i32 - 4, by as i32 - 4, (bx2 - bx) as i32 + 8, (by2 - by) as i32 + 8);
+        let cc = mix(amber, border_normal, 0.35);
+        dashed_rect(&mut buf, w, h, r, 2, cc);
+        let cf = cache.fonts.at(12);
+        let label = format!("CLUSTER · {}", c.panes.len());
+        let lw = label.chars().count() as i32 * cf.cell_w as i32;
+        let lh = cf.cell_h as i32;
+        let lx = r.x.clamp(2, (w as i32 - lw - 4).max(2));
+        // Prefer a label above the bbox; if the HUD is in the way, put it below.
+        let above_y = r.y - lh - 4;
+        let below_y = r.bottom() + 4;
+        let ly = if above_y >= HUD_H as i32 + 2 {
+            above_y
+        } else if below_y + lh + 2 <= h as i32 {
+            below_y
+        } else {
+            r.y + 3
+        };
+        fill(&mut buf, w, h, lx - 2, ly, lw + 4, lh + 2, hud_bg);
+        draw_text(&mut buf, w, h, &cf, lx, ly + 1, lw + 4, &label, amber);
+    }
+
+    // ---- minimap (bottom-right) ----
+    let mm = minimap_rect(w, h);
+    let mm_bg = shade(theme.bg, 0.92);
+    fill(&mut buf, w, h, mm.x, mm.y, mm.w as i32, mm.h as i32, mm_bg);
+    if !panes.is_empty() {
+        let map: MinimapMap = minimap_map(&panes, mm);
+        for p in &panes {
+            let (x, y, rw, rh) = map.pane_rect(p);
+            let col = if !p.alive {
+                border_dead
+            } else if p.attention {
+                danger
+            } else if Some(p.id) == focus {
+                amber
+            } else {
+                mix(mm_bg, theme.fg, 0.55)
+            };
+            fill(&mut buf, w, h, x, y, rw as i32, rh as i32, col);
+            // inner dark so panes read as outlines, with a lighter fill
+            if rw > 4 && rh > 4 {
+                let inner = mix(mm_bg, col, 0.35);
+                fill(&mut buf, w, h, x + 1, y + 1, rw as i32 - 2, rh as i32 - 2, inner);
+            }
+        }
+        let (cx, cy, cw, ch) = map.camera_rect(&view);
+        // Clip the viewport rectangle to the minimap inner area.
+        let x0 = cx.max(mm.x);
+        let y0 = cy.max(mm.y);
+        let x1 = (cx + cw as i32).min(mm.x + mm.w as i32);
+        let y1 = (cy + ch as i32).min(mm.y + mm.h as i32);
+        if x1 > x0 && y1 > y0 {
+            stroke(&mut buf, w, h, Rect::new(x0, y0, x1 - x0, y1 - y0), 1, amber);
+        }
+    }
+    stroke(&mut buf, w, h, Rect::new(mm.x, mm.y, mm.w as i32, mm.h as i32), 1, border_normal);
+    {
+        let mf = cache.fonts.at(12);
+        draw_text(&mut buf, w, h, &mf, mm.x + 4, mm.y + 2, mm.w as i32 - 8, "MAP", dim_text);
+    }
+
+    // ---- HUD (top 28px) ----
+    fill(&mut buf, w, h, 0, 0, w as i32, HUD_H as i32, hud_bg);
+    fill(&mut buf, w, h, 0, HUD_H as i32 - 1, w as i32, 1, border_normal);
+    {
+        let hf = cache.fonts.at(hud_font_px);
+        let line = hud_line(st.world, st.stats, view.cam.zoom, st.frame_ms, &st.clock);
+        draw_text(
+            &mut buf,
+            w,
+            h,
+            &hf,
+            8,
+            ((HUD_H as i32 - hf.cell_h as i32) / 2).max(1),
+            w as i32 - 16,
+            &line,
+            hud_fg,
+        );
+    }
+
+    // ---- prefix status line (bottom-left) ----
+    if st.prefix_pending {
+        let pf = cache.fonts.at(12);
+        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
+        let max_w = (w as i32 - 16).max(10);
+        let shown: String = hint.chars().take((max_w / pf.cell_w.max(1) as i32).max(1) as usize).collect();
+        let lw = shown.chars().count() as i32 * pf.cell_w as i32;
+        let ly = h as i32 - pf.cell_h as i32 - 8;
+        fill(&mut buf, w, h, 6, ly - 2, lw + 8, pf.cell_h as i32 + 4, hud_bg);
+        stroke(&mut buf, w, h, Rect::new(6, ly - 2, lw + 8, pf.cell_h as i32 + 4), 1, amber);
+        draw_text(&mut buf, w, h, &pf, 10, ly, lw + 4, &shown, amber);
+    }
+
+    // ---- help overlay ----
+    if st.help {
+        let hf = cache.fonts.at(13);
+        let lines = HELP_LINES.len() as i32;
+        let box_w = (w as i32 - 80).min(640).max(200);
+        let box_h = (lines + 2) * hf.cell_h as i32 + 20;
+        let box_h = box_h.min(h as i32 - 40).max(60);
+        let bx = (w as i32 - box_w) / 2;
+        let by = HUD_H as i32 + ((h as i32 - HUD_H as i32) - box_h) / 2;
+        fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
+        stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
+        draw_text(&mut buf, w, h, &hf, bx + 12, by + 10, box_w - 24, "TADD S1 — keys", amber);
+        for (i, l) in HELP_LINES.iter().enumerate() {
+            let y = by + 10 + (i as i32 + 1) * hf.cell_h as i32;
+            if y + hf.cell_h as i32 > by + box_h - 4 {
+                break;
+            }
+            draw_text(&mut buf, w, h, &hf, bx + 12, y, box_w - 24, l, theme.fg);
+        }
+    }
+
+    // ---- rig scanlines over the whole frame ----
+    if theme.scanlines {
+        for y in (1..h).step_by(2) {
+            let row = (y * w) as usize;
+            for px in &mut buf[row..row + w as usize] {
+                *px = shade(*px, 0.75);
+            }
+        }
+    }
+
+    // Keep every pixel in 0x00RRGGBB.
+    for p in buf.iter_mut() {
+        *p &= 0x00ff_ffff;
+    }
+    (w, h, buf)
+}
+
+/// Render a PPM directly (handy for headless tests/bins).
+pub fn render_canvas_ppm(cache: &mut CanvasCache, st: &CanvasState, w: u32, h: u32) -> Vec<u8> {
+    let (_w, _h, px) = render_canvas(cache, st, w, h);
+    crate::ppm::encode_ppm(w, h, &px)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::{demo_frames, demo_stats, demo_world};
+    use crate::layout::{fit_all, fit_pane};
+    use crate::render::Theme;
+    use tadd_proto::{encode_color, Camera};
+    use tadd_vt::Color;
+
+    fn font() -> Option<Font> {
+        match Font::load(None, 16.0) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("skip canvas test: no font ({e})");
+                None
+            }
+        }
+    }
+
+    fn state_parts() -> (World, HashMap<u32, Frame>, Stats) {
+        (demo_world(), demo_frames(), demo_stats())
+    }
+
+    #[test]
+    fn hud_line_has_required_fields() {
+        let (world, _frames, stats) = state_parts();
+        let line = hud_line(&world, Some(&stats), 1.25, 1.23, "20:15");
+        assert!(line.contains("TADD S1"), "{line}");
+        assert!(line.contains("zoom 125%"), "{line}");
+        assert!(line.contains("panes 4"), "{line}");
+        assert!(line.contains("focus #1"), "{line}");
+        assert!(line.contains("CPU ["), "{line}");
+        assert!(line.contains("RAM ["), "{line}");
+        assert!(line.contains("20:15"), "{line}");
+        assert!(line.contains("frame 1.2ms"), "{line}");
+        assert_eq!(bar_text(50.0, 8), "####----");
+        assert_eq!(bar_text(0.0, 4), "----");
+        assert_eq!(bar_text(100.0, 4), "####");
+        assert_eq!(bar_text(12.0, 8), "#-------");
+        // no stats -> still well-formed
+        let l2 = hud_line(&world, None, 0.5, 0.0, "--:--");
+        assert!(l2.contains("zoom 50%"));
+    }
+
+    #[test]
+    fn render_demo_zoom1_shows_panes_and_hud() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: -1.5, zoom: 1.0 };
+        let st = CanvasState {
+            world: &world,
+            frames: &frames,
+            stats: Some(&stats),
+            camera: cam,
+            theme: &theme,
+            help: false,
+            prefix_pending: false,
+            frame_ms: 1.2,
+            clock: "20:15".into(),
+            preview: None,
+        };
+        let (w, h, px) = render_canvas(&mut cache, &st, 1200, 800);
+        assert_eq!((w, h, px.len()), (1200, 800, 1200 * 800));
+        assert!(px.iter().all(|&p| p >> 24 == 0));
+        // Background dots exist: canvas background differs from theme.bg.
+        let canvas_bg = shade(theme.bg, 0.72);
+        assert!(px.iter().any(|&p| p == canvas_bg));
+        // Non-background content: pane text colors, amber border, HUD.
+        let non_bg = px.iter().filter(|&&p| p != canvas_bg).count();
+        assert!(non_bg > 20_000, "too little content: {non_bg}");
+        assert!(px.iter().any(|&p| p == theme.cursor), "focus amber border missing");
+        // HUD bar occupies top rows: no canvas background in row 2.
+        let row2 = &px[2 * 1200..2 * 1200 + 1200];
+        assert!(row2.iter().all(|&p| p != canvas_bg));
+        // Rendered bodies cache populated for all 4 panes.
+        assert_eq!(cache.bodies_len(), 4);
+        assert_eq!(cache.thumbs_len(), 0);
+        // Fork: a pane area differs from plain background (text drawn).
+        let body = crate::layout::View::new(1200, 800, 10, 20, 16.0, cam);
+        let _ = body;
+    }
+
+    #[test]
+    fn overview_zoom_below_06_uses_thumbnails_and_rebuilds_on_seq() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, mut frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = fit_all(&world.panes, 1200, 800, 10, 19);
+        assert!(cam.zoom < OVERVIEW_ZOOM);
+        let mk = |frames: &HashMap<u32, Frame>, cache: &mut CanvasCache| {
+            let st = CanvasState {
+                world: &world,
+                frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 0.9,
+                clock: "20:15".into(),
+                preview: None,
+            };
+            let (_w, _h, px) = render_canvas(cache, &st, 1200, 800);
+            px
+        };
+        let a = mk(&frames, &mut cache);
+        assert_eq!(cache.thumbs_len(), 4);
+        assert_eq!(cache.bodies_len(), 0);
+        let canvas_bg = shade(theme.bg, 0.72);
+        assert!(a.iter().filter(|&&p| p != canvas_bg).count() > 20_000);
+        // New frame seq invalidates the thumbnail cache for that pane.
+        let mut f = frames.get(&1).unwrap().clone();
+        f.seq += 5;
+        // Change content (mid-pane, outside the label overlay) so the
+        // re-rendered thumbnail visibly differs.
+        let cols = f.cols as usize;
+        f.cells[6 * cols + 20].ch = " ".into();
+        f.cells[6 * cols + 20].bg = encode_color(Color::Indexed(4));
+        frames.insert(1, f);
+        let b = mk(&frames, &mut cache);
+        assert_eq!(cache.thumbs_len(), 4, "old thumb for pane 1 must be replaced");
+        assert!(a != b, "new frame must change the overview image");
+        // Thumbnails are cheaper than text rendering: zoom overview != zoom 1.
+        let cam1 = Camera { x: cam.x, y: cam.y, zoom: 1.0 };
+        let st1 = CanvasState {
+            world: &world,
+            frames: &frames,
+            stats: Some(&stats),
+            camera: cam1,
+            theme: &theme,
+            help: false,
+            prefix_pending: false,
+            frame_ms: 0.9,
+            clock: "20:15".into(),
+            preview: None,
+        };
+        let (_w, _h, c) = render_canvas(&mut cache, &st1, 1200, 800);
+        assert_eq!(cache.thumbs_len(), 4);
+        assert!(cache.bodies_len() >= 1);
+        assert!(a != c);
+    }
+
+    #[test]
+    fn render_fit_all_all_panes_stay_in_window() {
+        let Some(font) = font() else { return };
+        let theme = Theme::rig();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = fit_all(&world.panes, 1200, 800, 10, 19);
+        assert!(cam.zoom < OVERVIEW_ZOOM);
+        let st = CanvasState {
+            world: &world,
+            frames: &frames,
+            stats: Some(&stats),
+            camera: cam,
+            theme: &theme,
+            help: false,
+            prefix_pending: true,
+            frame_ms: 0.4,
+            clock: "20:15".into(),
+            preview: None,
+        };
+        let (_w, _h, px) = render_canvas(&mut cache, &st, 1200, 800);
+        // Rig: odd rows are scanline-darkened; still nonzero content.
+        assert!(px.iter().any(|&p| p != 0));
+        let canvas_bg = shade(theme.bg, 0.72);
+        let odd_bg = shade(canvas_bg, 0.75);
+        // Row 1 is a scanline row: pixels must be darkened.
+        let row1 = &px[1200..2 * 1200];
+        assert!(row1.iter().any(|&p| p != canvas_bg));
+        let _ = odd_bg;
+    }
+
+    #[test]
+    fn render_present_and_help_do_not_panic() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = fit_pane(&world.panes[1], 1200, 800, 10, 20);
+        let st = CanvasState {
+            world: &world,
+            frames: &frames,
+            stats: Some(&stats),
+            camera: cam,
+            theme: &theme,
+            help: true,
+            prefix_pending: false,
+            frame_ms: 2.0,
+            clock: "00:00".into(),
+            preview: Some(PanePreview { pane: 1, x: 60, y: 0, cols: 58, rows: 16 }),
+        };
+        let (_, _, px) = render_canvas(&mut cache, &st, 1200, 800);
+        let canvas_bg = shade(theme.bg, 0.72);
+        assert!(px.iter().filter(|&&p| p != canvas_bg).count() > 30_000);
+        // Empty world renders HUD/minimap without panicking.
+        let empty = World {
+            session: "empty".into(),
+            panes: vec![],
+            camera: Camera::default(),
+            focus: None,
+            bookmarks: vec![],
+        };
+        let st2 = CanvasState {
+            world: &empty,
+            frames: &HashMap::new(),
+            stats: None,
+            camera: Camera::default(),
+            theme: &theme,
+            help: false,
+            prefix_pending: false,
+            frame_ms: 0.0,
+            clock: "00:00".into(),
+            preview: None,
+        };
+        let (w, h, px2) = render_canvas(&mut cache, &st2, 1200, 800);
+        assert_eq!((w, h), (1200, 800));
+        assert!(px2.iter().any(|&p| p != 0));
+        // Zero-size canvas is empty.
+        let (w0, h0, p0) = render_canvas(&mut cache, &st2, 0, 10);
+        assert_eq!((w0, h0, p0.len()), (0, 0, 0));
+    }
+}

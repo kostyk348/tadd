@@ -1,4 +1,4 @@
-//! tadd — terminal daemon: PTY sessions, VT screen, JSON-RPC over a Unix socket.
+//! tadd — terminal daemon: PTY worlds, VT screens, JSON-RPC over a Unix socket.
 
 mod pty;
 mod server;
@@ -31,11 +31,14 @@ struct Args {
     cols: u16,
     rows: u16,
     no_main: bool,
+    state: Option<PathBuf>,
+    no_restore: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: tadd [--socket PATH] [--shell PATH] [--cwd DIR] [--cols N] [--rows N] [--no-main]"
+        "usage: tadd [--socket PATH] [--shell PATH] [--cwd DIR] [--cols N] [--rows N] [--no-main]\n\
+         \x20           [--state PATH] [--no-restore]"
     );
     std::process::exit(1);
 }
@@ -48,6 +51,8 @@ fn parse_args() -> Args {
         cols: 80,
         rows: 24,
         no_main: false,
+        state: None,
+        no_restore: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -78,6 +83,8 @@ fn parse_args() -> Args {
                     std::process::exit(1);
                 });
             }
+            "--state" => a.state = Some(PathBuf::from(take_val("--state"))),
+            "--no-restore" => a.no_restore = true,
             "--no-main" => a.no_main = true,
             "-h" | "--help" => usage(),
             other => {
@@ -105,7 +112,7 @@ fn main() {
     let args = parse_args();
     install_signals();
 
-    let sock = args.socket.unwrap_or_else(default_sock_path);
+    let sock = args.socket.clone().unwrap_or_else(default_sock_path);
     let sock_str = sock.to_string_lossy().to_string();
     if let Some(parent) = sock.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
@@ -139,13 +146,32 @@ fn main() {
         .or_else(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "/bin/sh".to_string());
 
+    // Default state file: <socket dir>/world.json
+    let state_path = args.state.clone().unwrap_or_else(|| {
+        sock.parent()
+            .map(|p| p.join("world.json"))
+            .unwrap_or_else(|| PathBuf::from("world.json"))
+    });
+    let state_str = state_path.to_string_lossy().to_string();
+
     let shared = Arc::new(Mutex::new(server::ServerState {
         sessions: std::collections::HashMap::new(),
         sock_path: sock_str.clone(),
         shell: default_shell.clone(),
+        state_path: state_str.clone(),
+        suspend_persist: false,
     }));
 
-    if !args.no_main {
+    // Restore the persisted world (if any) instead of spawning a fresh main.
+    let mut restored = 0usize;
+    if !args.no_restore {
+        match server::restore_from_disk(&shared) {
+            Ok(n) => restored = n,
+            Err(e) => eprintln!("tadd: restore failed: {e}"),
+        }
+    }
+
+    if restored == 0 && !args.no_main {
         let cwd = args
             .cwd
             .clone()
@@ -166,7 +192,9 @@ fn main() {
         }
     }
 
-    eprintln!("tadd: listening on {sock_str}");
+    server::start_stats(shared.clone());
+
+    eprintln!("tadd: listening on {sock_str} (state {state_str})");
 
     server::serve(shared.clone(), listener);
 
