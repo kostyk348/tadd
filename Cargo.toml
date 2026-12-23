@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tadd-vt",
+    "crates/tadd-proto",
+    "crates/tadd",
+    "crates/taddctl",
+    "crates/tadterm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["kostyk348"]
+repository = "https://github.com/kostyk348/tadd"
+
+[workspace.dependencies]
+tadd-vt = { path = "crates/tadd-vt" }
+tadd-proto = { path = "crates/tadd-proto" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+libc = "0.2"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+winit = "0.30"
+softbuffer = "0.4"
+ab_glyph = "0.2"
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = 2
+lto = "thin"

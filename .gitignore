@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.ppm
+*.png
+!shots/*.png
+.DS_Store

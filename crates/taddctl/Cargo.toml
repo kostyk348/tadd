@@ -1,0 +1,15 @@
+[package]
+name = "taddctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "taddctl — CLI client for the tadd daemon"
+
+[[bin]]
+name = "taddctl"
+path = "src/main.rs"
+
+[dependencies]
+tadd-proto.workspace = true
+serde_json.workspace = true
+libc.workspace = true
