@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use tadd_proto::{Frame, PaneInfo, Stats, World};
+use crate::copyview::{format_match, scroll_status_line, CopyView, SearchOverlay};
 use crate::font::{Font, FontSet};
 use crate::layout::{
     clusters_default, minimap_map, minimap_rect, HUD_H, MinimapMap, OVERVIEW_ZOOM, Rect, View,
 };
-use crate::render::{draw_mask, fill_rect, render_frame_ex, unpack, Theme};
+use crate::render::{draw_mask, fill_rect, render_frame_hl, unpack, Theme};
 
 // The imports above intentionally avoid private helpers; local color math:
 fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -91,6 +92,20 @@ impl CanvasCache {
         cursor: bool,
         theme: &Theme,
     ) -> &Image {
+        self.body_image_hl(frame, cell_w, cell_h, font_px, cursor, theme, None)
+    }
+
+    /// Body image with an optional highlighted row (bg blended to the accent).
+    fn body_image_hl(
+        &mut self,
+        frame: &Frame,
+        cell_w: u32,
+        cell_h: u32,
+        font_px: u32,
+        cursor: bool,
+        theme: &Theme,
+        highlight: Option<(usize, u32)>,
+    ) -> &Image {
         let key = BodyKey {
             pane: frame.pane,
             seq: frame.seq,
@@ -104,7 +119,7 @@ impl CanvasCache {
         };
         if !self.bodies.contains_key(&key) {
             let font = self.fonts.at(font_px);
-            let (w, h, px) = render_frame_ex(frame, &font, cell_w, cell_h, theme, cursor);
+            let (w, h, px) = render_frame_hl(frame, &font, cell_w, cell_h, theme, cursor, highlight);
             // Drop old rendered bodies for this pane (old seq or zoom size).
             self.bodies.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
             self.bodies.insert(key.clone(), Image { w, h, px });
@@ -124,7 +139,7 @@ impl CanvasCache {
         };
         if !self.thumbs.contains_key(&key) {
             let font = self.fonts.at(8);
-            let (w, h, px) = render_frame_ex(frame, &font, cell_w, cell_h, theme, false);
+            let (w, h, px) = render_frame_hl(frame, &font, cell_w, cell_h, theme, false, None);
             // Drop old thumbnails for this pane (any old size/seq).
             self.thumbs.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
             self.thumbs.insert(key.clone(), Image { w, h, px });
@@ -155,6 +170,12 @@ pub struct CanvasState<'a> {
     pub frame_ms: f32,
     pub clock: String,
     pub preview: Option<PanePreview>,
+    /// S2: active copy/scroll view (renders the focused pane from its lines).
+    pub scroll: Option<&'a CopyView>,
+    /// S2: `/` search overlay (input line + results).
+    pub search: Option<&'a SearchOverlay>,
+    /// S2: transient status text (bookmark name, errors), bottom-left.
+    pub status: Option<&'a str>,
 }
 
 fn fill(buf: &mut [u32], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
@@ -316,12 +337,18 @@ pub fn hud_line(world: &World, stats: Option<&Stats>, zoom: f32, frame_ms: f32, 
     let ram_show = stats
         .map(|s| format!("{:.1}/{:.1}G", s.mem_used_mb as f32 / 1024.0, s.mem_total_mb as f32 / 1024.0))
         .unwrap_or_else(|| "-".into());
+    let sync_part = if world.broadcast.is_empty() {
+        String::new()
+    } else {
+        format!(" · sync {}", world.broadcast.len())
+    };
     format!(
-        "TADD S1 · {} · zoom {:.0}% · panes {} · focus {} · CPU [{}] {} · RAM [{}] {} · {} · frame {:.1}ms",
+        "TADD S1 · {} · zoom {:.0}% · panes {} · focus {}{} · CPU [{}] {} · RAM [{}] {} · {} · frame {:.1}ms",
         world.session,
         zoom * 100.0,
         panes,
         focus,
+        sync_part,
         bar_text(cpu, 8),
         cpu_show,
         bar_text(ram_pct, 8),
@@ -331,6 +358,20 @@ pub fn hud_line(world: &World, stats: Option<&Stats>, zoom: f32, frame_ms: f32, 
     )
 }
 
+/// `⇄ SYNC` badge drawn in the title bar of panes in `world.broadcast`.
+pub const SYNC_BADGE: &str = "⇄ SYNC";
+
+/// Pane title text (pure, unit-tested): `#id title [SCROLL top/total] cols×rows cpu%`.
+pub fn pane_title_label(p: &PaneInfo, cpu: f32, scroll: Option<(usize, usize)>) -> String {
+    match scroll {
+        Some((top, total)) => format!(
+            "#{} {} [SCROLL {}/{}] {}×{} {:.0}%",
+            p.id, p.title, top, total, p.cols, p.rows, cpu
+        ),
+        None => format!("#{} {} {}×{} {:.0}%", p.id, p.title, p.cols, p.rows, cpu),
+    }
+}
+
 const HELP_LINES: &[&str] = &[
     "PREFIX: Ctrl+B (status hint at bottom-left while pending)",
     "  n / |      split right from focused pane",
@@ -338,6 +379,11 @@ const HELP_LINES: &[&str] = &[
     "  x          close focused pane",
     "  h j k l    directional focus (or arrow keys)",
     "  Tab / o    focus next pane by id (cycle)",
+    "  [          scroll view / copy mode of focused pane (j/k PgUp/PgDn g G q)",
+    "  /          search pane outputs (Enter search, j/k select, Enter jump, Esc)",
+    "  s          sync/broadcast toggle for focused pane cluster (⇄ SYNC)",
+    "  b / B      bookmark camera as bN / jump to next bookmark",
+    "  u          undelete last closed pane",
     "  z          present: fit focused pane / restore camera",
     "  c          center camera on focused pane",
     "  m          fit all panes (overview when zoom < 0.6)",
@@ -348,7 +394,7 @@ const HELP_LINES: &[&str] = &[
     "MOUSE (no prefix):",
     "  click body/title  focus; drag title = move pane",
     "  drag right/bottom edge or corner = resize pane (min 20x5)",
-    "  drag empty canvas = pan camera; wheel = pan 3 cells",
+    "  drag empty canvas = pan camera; wheel = pan 3 cells (scroll view: wheel scrolls)",
     "  Ctrl+wheel = zoom around cursor; minimap click = jump",
     "  double-click empty = fit all",
     "",
@@ -445,7 +491,26 @@ pub fn render_canvas(
 
         // Body.
         fill(&mut buf, w, h, body_r.x, body_r.y, body_r.w, body_r.h, theme.bg);
-        if let Some(frame) = st.frames.get(&p.id) {
+        let copy_view = st.scroll.filter(|cv| cv.pane == p.id);
+        if let Some(cv) = copy_view {
+            // S2 scroll/copy view: body comes from the captured lines (never
+            // from the live frame), cursor hidden, optional highlighted row.
+            let frame = cv.to_frame();
+            let cpx = view.cpx();
+            let cpy = view.cpy();
+            let fpx = view.font_px();
+            let hl_row = cv.visible_highlight();
+            let body = cache.body_image_hl(
+                &frame,
+                cpx,
+                cpy,
+                fpx,
+                false,
+                theme,
+                hl_row.map(|r| (r, amber)),
+            );
+            blit_clipped(&mut buf, w, h, body, body_r.x, body_r.y, body_r);
+        } else if let Some(frame) = st.frames.get(&p.id) {
             if overview {
                 let tw = (view.cell_w / 2).max(1);
                 let th = (view.cell_h / 2).max(1);
@@ -489,17 +554,32 @@ pub fn render_canvas(
         // Title background.
         fill(&mut buf, w, h, title_r.x, title_r.y, title_r.w, title_r.h, title_bg);
 
-        // Border / status styling.
+        // Border / status styling. Panes in `world.broadcast` get a distinct
+        // cyan frame (inside the amber focus frame when focused).
+        let sync_col = if theme.mono { amber } else { 0x2ec9d9 };
+        let synced = st.world.broadcast.contains(&p.id);
         let (border_color, border_w) = if is_focus {
             (amber, 2)
         } else if !p.alive {
             (border_dead, 1)
+        } else if synced {
+            (sync_col, 2)
         } else if p.attention {
             (danger, 2)
         } else {
             (border_normal, 1)
         };
         stroke(&mut buf, w, h, full_r, border_w, border_color);
+        if synced && is_focus {
+            stroke(
+                &mut buf,
+                w,
+                h,
+                Rect::new(full_r.x + 2, full_r.y + 2, full_r.w - 4, full_r.h - 4),
+                1,
+                sync_col,
+            );
+        }
         if is_focus {
             // Amber corner brackets (2px border + 3px brackets).
             let l = 14.min(full_r.w / 3).min(full_r.h / 3).max(4);
@@ -529,7 +609,7 @@ pub fn render_canvas(
             .stats
             .and_then(|s| s.panes.iter().find(|ps| ps.pane == p.id).map(|ps| ps.cpu_pct))
             .unwrap_or(p.cpu_pct);
-        let label = format!("#{} {} {}×{} {:.0}%", p.id, p.title, p.cols, p.rows, cpu);
+        let label = pane_title_label(p, cpu, copy_view.map(|cv| (cv.top_line(), cv.total())));
         let pad = 4;
         draw_text(
             &mut buf,
@@ -542,14 +622,16 @@ pub fn render_canvas(
             &label,
             if is_focus || p.attention { title_fg } else { dim_text },
         );
-        // Badges on the right side of the title bar.
+        // Badges on the right side of the title bar (right-to-left):
+        // `!`, `exit N`, then `⇄ SYNC`.
+        let bf = cache.fonts.at(12);
+        let bh = (title_r.h - 2).max(6);
+        let mut right = title_r.right() - 2;
         if p.attention && p.alive {
             let bw = 16.min(title_r.w / 2).max(8);
-            let bh = (title_r.h - 2).max(6);
-            let bx = title_r.right() - bw - 2;
+            let bx = right - bw;
             let by = title_r.y + 1;
             fill(&mut buf, w, h, bx, by, bw, bh, danger);
-            let bf = cache.fonts.at(12);
             draw_text(
                 &mut buf,
                 w,
@@ -561,14 +643,13 @@ pub fn render_canvas(
                 "!",
                 shade(theme.bg, 0.6),
             );
+            right = bx - 3;
         }
         if !p.alive {
             // `exit N` badge in the title bar.
             let text = format!("exit {}", p.exit_code.unwrap_or(-1));
-            let bf = cache.fonts.at(12);
-            let bw = (text.chars().count() as i32 * bf.cell_w as i32 + 8).min(title_r.w - 4);
-            let bh = (title_r.h - 2).max(bf.cell_h as i32).min(title_r.h);
-            let bx = title_r.right() - bw - 2;
+            let bw = (text.chars().count() as i32 * bf.cell_w as i32 + 8).min(title_r.w - 4).max(8);
+            let bx = right - bw;
             let by = title_r.y + ((title_r.h - bh) / 2).max(0);
             fill(&mut buf, w, h, bx, by, bw, bh, border_dead);
             draw_text(
@@ -581,6 +662,25 @@ pub fn render_canvas(
                 bw - 4,
                 &text,
                 theme.fg,
+            );
+            right = bx - 3;
+        }
+        if synced {
+            // `⇄ SYNC` badge for panes in world.broadcast.
+            let bw = (SYNC_BADGE.chars().count() as i32 * bf.cell_w as i32 + 8).min(title_r.w - 4).max(8);
+            let bx = (right - bw).max(title_r.x + 2);
+            let by = title_r.y + ((title_r.h - bh) / 2).max(0);
+            fill(&mut buf, w, h, bx, by, bw, bh, sync_col);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &bf,
+                bx + 4,
+                by + ((bh - bf.cell_h as i32) / 2).max(0),
+                bw - 4,
+                SYNC_BADGE,
+                shade(theme.bg, 0.35),
             );
         }
     }
@@ -676,7 +776,7 @@ pub fn render_canvas(
     // ---- prefix status line (bottom-left) ----
     if st.prefix_pending {
         let pf = cache.fonts.at(12);
-        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
+        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · [ scroll · / search · s sync · b/B bookmark · u undelete · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
         let max_w = (w as i32 - 16).max(10);
         let shown: String = hint.chars().take((max_w / pf.cell_w.max(1) as i32).max(1) as usize).collect();
         let lw = shown.chars().count() as i32 * pf.cell_w as i32;
@@ -684,6 +784,88 @@ pub fn render_canvas(
         fill(&mut buf, w, h, 6, ly - 2, lw + 8, pf.cell_h as i32 + 4, hud_bg);
         stroke(&mut buf, w, h, Rect::new(6, ly - 2, lw + 8, pf.cell_h as i32 + 4), 1, amber);
         draw_text(&mut buf, w, h, &pf, 10, ly, lw + 4, &shown, amber);
+    }
+
+    // ---- transient status (bookmark name, hints) bottom-left ----
+    if let Some(st_text) = st.status {
+        if !st_text.is_empty() && st.scroll.is_none() {
+            let sf = cache.fonts.at(12);
+            let lw = (st_text.chars().count() as i32 * sf.cell_w as i32).min(w as i32 - 16);
+            let ly = h as i32 - sf.cell_h as i32 - 8;
+            fill(&mut buf, w, h, 6, ly - 2, lw + 8, sf.cell_h as i32 + 4, hud_bg);
+            stroke(&mut buf, w, h, Rect::new(6, ly - 2, lw + 8, sf.cell_h as i32 + 4), 1, amber);
+            draw_text(&mut buf, w, h, &sf, 10, ly, lw, st_text, amber);
+        }
+    }
+
+    // ---- S2 scroll/copy view status bar (bottom) ----
+    if let Some(cv) = st.scroll {
+        let sf = cache.fonts.at(12);
+        let bar_h = sf.cell_h as i32 + 10;
+        let by = h as i32 - bar_h;
+        fill(&mut buf, w, h, 0, by, w as i32, bar_h, hud_bg);
+        fill(&mut buf, w, h, 0, by, w as i32, 1, amber);
+        let text = scroll_status_line(cv);
+        draw_text(&mut buf, w, h, &sf, 8, by + 5, w as i32 - 16, &text, amber);
+    }
+
+    // ---- S2 search overlay (bottom) ----
+    if let Some(so) = st.search {
+        let sf = cache.fonts.at(13);
+        let lh = sf.cell_h as i32;
+        let (start, end) = so.visible_range();
+        let rows_n = end.saturating_sub(start) as i32;
+        let has_msg = so.message.is_some();
+        let box_w = (w as i32 - 60).min(760).max(240);
+        let extra = rows_n + if has_msg { 1 } else { 0 };
+        let box_h = (2 + extra) * lh + 18;
+        let box_h = box_h.min(h as i32 - HUD_H as i32 - 20).max(lh * 2 + 12);
+        let bx = (w as i32 - box_w) / 2;
+        let by = h as i32 - box_h - 10;
+        fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
+        stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
+        let mut y = by + 8;
+        // Input line.
+        let cursor = if so.input { "█" } else { "" };
+        let prompt = format!("SEARCH: {}{}", so.query, cursor);
+        draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, &prompt, theme.fg);
+        y += lh;
+        // Result rows (max SEARCH_MAX_VISIBLE) or the `no matches` message.
+        let max_chars = (((box_w - 28) / sf.cell_w.max(1) as i32).max(8)) as usize;
+        for (i, m) in so.matches()[start..end].iter().enumerate() {
+            let idx = start + i;
+            let is_sel = idx == so.selected;
+            if is_sel {
+                fill(&mut buf, w, h, bx + 4, y - 1, box_w - 8, lh, mix(theme.bg, amber, 0.30));
+            }
+            let row = format_match(m, max_chars);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &sf,
+                bx + 10,
+                y,
+                box_w - 20,
+                &row,
+                if is_sel { title_fg } else { dim_text },
+            );
+            y += lh;
+        }
+        if let Some(msg) = &so.message {
+            draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, msg, danger);
+            y += lh;
+        }
+        let footer = so.footer().unwrap_or_else(|| {
+            if so.input {
+                "Enter: search · Esc: close".to_string()
+            } else if so.message.is_some() {
+                "matches 0 / total 0".to_string()
+            } else {
+                String::new()
+            }
+        });
+        draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, &footer, amber);
     }
 
     // ---- help overlay ----
@@ -792,6 +974,9 @@ mod tests {
             frame_ms: 1.2,
             clock: "20:15".into(),
             preview: None,
+            scroll: None,
+            search: None,
+            status: None,
         };
         let (w, h, px) = render_canvas(&mut cache, &st, 1200, 800);
         assert_eq!((w, h, px.len()), (1200, 800, 1200 * 800));
@@ -834,6 +1019,9 @@ mod tests {
                 frame_ms: 0.9,
                 clock: "20:15".into(),
                 preview: None,
+                scroll: None,
+                search: None,
+                status: None,
             };
             let (_w, _h, px) = render_canvas(cache, &st, 1200, 800);
             px
@@ -868,6 +1056,9 @@ mod tests {
             frame_ms: 0.9,
             clock: "20:15".into(),
             preview: None,
+            scroll: None,
+            search: None,
+            status: None,
         };
         let (_w, _h, c) = render_canvas(&mut cache, &st1, 1200, 800);
         assert_eq!(cache.thumbs_len(), 4);
@@ -894,6 +1085,9 @@ mod tests {
             frame_ms: 0.4,
             clock: "20:15".into(),
             preview: None,
+            scroll: None,
+            search: None,
+            status: None,
         };
         let (_w, _h, px) = render_canvas(&mut cache, &st, 1200, 800);
         // Rig: odd rows are scanline-darkened; still nonzero content.
@@ -924,6 +1118,9 @@ mod tests {
             frame_ms: 2.0,
             clock: "00:00".into(),
             preview: Some(PanePreview { pane: 1, x: 60, y: 0, cols: 58, rows: 16 }),
+            scroll: None,
+            search: None,
+            status: None,
         };
         let (_, _, px) = render_canvas(&mut cache, &st, 1200, 800);
         let canvas_bg = shade(theme.bg, 0.72);
@@ -935,6 +1132,7 @@ mod tests {
             camera: Camera::default(),
             focus: None,
             bookmarks: vec![],
+            broadcast: vec![],
         };
         let st2 = CanvasState {
             world: &empty,
@@ -947,6 +1145,9 @@ mod tests {
             frame_ms: 0.0,
             clock: "00:00".into(),
             preview: None,
+            scroll: None,
+            search: None,
+            status: None,
         };
         let (w, h, px2) = render_canvas(&mut cache, &st2, 1200, 800);
         assert_eq!((w, h), (1200, 800));
@@ -954,5 +1155,231 @@ mod tests {
         // Zero-size canvas is empty.
         let (w0, h0, p0) = render_canvas(&mut cache, &st2, 0, 10);
         assert_eq!((w0, h0, p0.len()), (0, 0, 0));
+    }
+
+    // ---- S2: sync HUD/badges, scroll view, search overlay ----
+
+    fn cell_dto(c: &str, fg: u32, bg: u32) -> tadd_proto::CellDto {
+        tadd_proto::CellDto { ch: c.into(), fg, bg, a: 0 }
+    }
+
+    fn copy_lines(n: usize, cols: usize, text: &str) -> Vec<Vec<tadd_proto::CellDto>> {
+        let mut lines = Vec::new();
+        for i in 0..n {
+            let mut l = vec![cell_dto(" ", 0, 0); cols];
+            let s = format!("{text}{i}");
+            for (k, ch) in s.chars().enumerate() {
+                if k < cols {
+                    l[k] = cell_dto(&ch.to_string(), encode_color(Color::Indexed(3)), 0);
+                }
+            }
+            lines.push(l);
+        }
+        lines
+    }
+
+    #[test]
+    fn hud_shows_sync_and_title_labels_scroll_and_sync() {
+        let (mut world, _frames, stats) = state_parts();
+        let line = hud_line(&world, Some(&stats), 1.0, 0.5, "12:00");
+        assert!(!line.contains("sync"), "{line}");
+        world.broadcast = vec![0, 2];
+        let line = hud_line(&world, Some(&stats), 1.0, 0.5, "12:00");
+        assert!(line.contains("sync 2"), "{line}");
+        assert!(line.contains("focus #1"), "{line}");
+        // Title labels.
+        let p = world.panes[0].clone();
+        let plain = pane_title_label(&p, 12.4, None);
+        assert!(plain.starts_with(&format!("#{} {}", p.id, p.title)), "{plain}");
+        assert!(plain.contains("×"), "{plain}");
+        assert!(!plain.contains("SCROLL"));
+        let scrolled = pane_title_label(&p, 12.4, Some((57, 80)));
+        assert!(scrolled.contains("[SCROLL 57/80]"), "{scrolled}");
+        assert!(SYNC_BADGE.contains("SYNC"));
+    }
+
+    #[test]
+    fn scroll_view_draws_lines_from_scrollback_and_hides_cursor() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: 0.0, zoom: 1.0 };
+        let bf = cache.fonts.at(16);
+        let cw = bf.cell_w.max(1);
+        let ch = bf.cell_h.max(1);
+        let p0 = world.panes[0].clone();
+        let body = View::new(1200, 800, cw, ch, 16.0, cam).pane_body_rect(&p0);
+        let count_body_non_bg = |px: &[u32]| -> usize {
+            let mut n = 0;
+            // Inset by the border thickness so only the pane body interior counts.
+            for y in (body.y + 4).max(HUD_H as i32)..(body.bottom() - 4).min(800) {
+                for x in (body.x + 4).max(0)..(body.right() - 4).min(1200) {
+                    if px[(y as u32 * 1200 + x as u32) as usize] != theme.bg {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let render = |cache: &mut CanvasCache, scroll: Option<&CopyView>, status: Option<&str>| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll,
+                search: None,
+                status,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        // Blank copy view (all spaces) -> the pane body is empty theme.bg.
+        let blank = CopyView::new(
+            p0.id,
+            p0.cols,
+            p0.rows,
+            vec![vec![cell_dto(" ", 0, 0); p0.cols as usize]; 60],
+        );
+        let px_blank = render(&mut cache, Some(&blank), None);
+        assert_eq!(count_body_non_bg(&px_blank), 0, "blank copy view body must be empty");
+
+        // Scrollback lines with text -> visible in the body.
+        let mut cv = CopyView::new(p0.id, p0.cols, p0.rows, copy_lines(80, p0.cols as usize, "SB-"));
+        cv.to_top();
+        assert_eq!(cv.total(), 80);
+        let px_top = render(&mut cache, Some(&cv), None);
+        assert!(
+            count_body_non_bg(&px_top) > 500,
+            "scrollback text must be drawn: {}",
+            count_body_non_bg(&px_top)
+        );
+        // Different offset -> different image.
+        cv.to_bottom();
+        let px_bottom = render(&mut cache, Some(&cv), None);
+        assert_ne!(px_top, px_bottom, "scrolling must change the rendered view");
+        // Highlight changes pixels (accent background on that row).
+        cv.highlight = Some(cv.offset + 3);
+        let px_hl = render(&mut cache, Some(&cv), None);
+        assert_ne!(px_bottom, px_hl, "highlight must change the rendered view");
+        // Scroll status bar at the bottom differs from the plain render.
+        let px_none = render(&mut cache, None, None);
+        assert_ne!(px_none, px_bottom, "scroll status bar must be drawn");
+        // Cursor hidden: the copy frame never shows a cursor.
+        assert!(!cv.to_frame().cursor_visible);
+        // Also compare with normal view of the same pane: must differ.
+        assert_ne!(px_top, px_none);
+        // Transient status line changes the image too.
+        let px_status = render(&mut cache, None, Some("bookmark b1"));
+        assert_ne!(px_none, px_status);
+    }
+
+    #[test]
+    fn broadcast_world_renders_sync_badge_and_distinct_frame() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (mut world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: 0.0, zoom: 1.0 };
+        let mk = |cache: &mut CanvasCache, world: &World| {
+            let st = CanvasState {
+                world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search: None,
+                status: None,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let plain = mk(&mut cache, &world);
+        let sync_col = 0x2ec9d9u32;
+        assert!(!plain.contains(&sync_col), "no sync color without broadcast");
+        world.broadcast = vec![0, 1];
+        let synced = mk(&mut cache, &world);
+        assert!(synced.contains(&sync_col), "sync badge/frame color missing");
+        assert_ne!(plain, synced);
+    }
+
+    #[test]
+    fn search_overlay_renders_results_and_no_matches() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: 0.0, zoom: 1.0 };
+        let mk = |cache: &mut CanvasCache, search: Option<&SearchOverlay>| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search,
+                status: None,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let plain = mk(&mut cache, None);
+        // Input mode overlay.
+        let mut ov = SearchOverlay::new();
+        for c in "marker".chars() {
+            ov.typed(c);
+        }
+        let input_px = mk(&mut cache, Some(&ov));
+        assert_ne!(plain, input_px);
+        // Results mode: 20 matches, selection visible.
+        let mut ov2 = SearchOverlay::new();
+        ov2.query = "marker".into();
+        ov2.set_results(tadd_proto::SearchResult {
+            matches: (0..20)
+                .map(|i| tadd_proto::SearchMatch {
+                    pane: i % 3,
+                    line: i * 7,
+                    text: format!("line with marker #{i}"),
+                    scrollback: true,
+                })
+                .collect(),
+            total: 42,
+        });
+        let res_px = mk(&mut cache, Some(&ov2));
+        assert_ne!(plain, res_px);
+        assert_ne!(input_px, res_px);
+        // Selection highlight changes pixels.
+        let before = res_px.clone();
+        ov2.move_selection(2);
+        assert_ne!(before, mk(&mut cache, Some(&ov2)));
+        // `no matches` message overlay renders.
+        let mut ov3 = SearchOverlay::new();
+        ov3.query = "zzz".into();
+        ov3.set_no_matches();
+        assert_ne!(plain, mk(&mut cache, Some(&ov3)));
+    }
+
+    #[test]
+    fn help_overlay_mentions_s2_keys() {
+        let text = HELP_LINES.join("\n");
+        for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete"] {
+            assert!(text.contains(needle), "help missing {needle:?}");
+        }
     }
 }

@@ -12,9 +12,10 @@ use std::thread;
 
 use serde_json::Value;
 use tadd_proto::{
-    AttachParams, AttachResult, BookmarkAddParams, BookmarkRemoveParams, CameraSetParams,
-    ExitInfo, Frame, InputParams, PaneEvent, PaneGeometryParams, PaneMoveParams, PaneNewParams,
-    PaneRef, Req, ResizeParams, Resp, SessionRef, SplitParams, Stats, World,
+    AttachParams, AttachResult, BookmarkAddParams, BookmarkRemoveParams, BroadcastSetParams,
+    CameraSetParams, ExitInfo, Frame, InputParams, PaneEvent, PaneGeometryParams, PaneMoveParams,
+    PaneNewParams, PaneRef, PaneUndeleteParams, Req, ResizeParams, Resp, SearchParams, SearchResult,
+    SessionRef, Snapshot, SnapshotParams, SplitParams, Stats, World,
 };
 
 /// Messages delivered from the daemon reader thread to the UI thread.
@@ -62,10 +63,70 @@ fn send_req(w: &mut impl Write, req: &Req) -> io::Result<()> {
 pub struct ClientHandle {
     writer: Mutex<UnixStream>,
     next_id: AtomicU64,
+    socket: PathBuf,
     pub session: String,
 }
 
 impl ClientHandle {
+    /// One-shot RPC on its own UDS connection: send `Req{id:1}`, read lines
+    /// until `Resp{id:1}` (events ignored), close. Used for S2 calls
+    /// (`snapshot`, `search`, `broadcast.set`, `pane.undelete`).
+    fn oneshot(&self, method: &str, params: Value) -> io::Result<Value> {
+        let mut stream = UnixStream::connect(&self.socket)?;
+        let req = Req { id: 1, method: method.to_string(), params };
+        send_req(&mut stream, &req)?;
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let resp = read_until_resp(&mut reader, 1)?;
+        if resp.ok {
+            Ok(resp.data.unwrap_or(Value::Null))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Other,
+                resp.error.unwrap_or_else(|| format!("{method} failed")),
+            ))
+        }
+    }
+
+    /// Request a snapshot (optionally including scrollback lines as cells).
+    pub fn snapshot(&self, pane: u32, scrollback: bool) -> io::Result<Snapshot> {
+        let params = SnapshotParams { session: self.session.clone(), pane, scrollback };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        let data = self.oneshot("snapshot", v)?;
+        serde_json::from_value(data).map_err(|e| invalid(format!("bad Snapshot: {e}")))
+    }
+
+    /// Case-insensitive search over all panes (or one pane) of the session.
+    pub fn search(
+        &self,
+        query: &str,
+        pane: Option<u32>,
+        limit: Option<u32>,
+    ) -> io::Result<SearchResult> {
+        let params = SearchParams {
+            session: self.session.clone(),
+            pane,
+            query: query.to_string(),
+            limit,
+        };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        let data = self.oneshot("search", v)?;
+        serde_json::from_value(data).map_err(|e| invalid(format!("bad SearchResult: {e}")))
+    }
+
+    /// Replace the session's broadcast (synchronize-panes) pane set.
+    pub fn broadcast_set(&self, panes: &[u32]) -> io::Result<()> {
+        let params = BroadcastSetParams { session: self.session.clone(), panes: panes.to_vec() };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.oneshot("broadcast.set", v).map(|_| ())
+    }
+
+    /// Undo close: restore the last closed pane (or a specific closed pane id).
+    pub fn undelete(&self, pane: Option<u32>) -> io::Result<()> {
+        let params = PaneUndeleteParams { session: self.session.clone(), pane };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        self.oneshot("pane.undelete", v).map(|_| ())
+    }
+
     fn send(&self, method: &str, params: Value) -> io::Result<u64> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = Req { id, method: method.to_string(), params };
@@ -234,6 +295,7 @@ pub fn connect_and_attach(
         ClientHandle {
             writer: Mutex::new(stream),
             next_id: AtomicU64::new(2),
+            socket: socket.to_path_buf(),
             session: session.to_string(),
         },
         rx,
@@ -368,6 +430,7 @@ mod tests {
             camera: Camera::default(),
             focus: Some(0),
             bookmarks: vec![],
+            broadcast: vec![],
         }
     }
 
@@ -559,5 +622,121 @@ mod tests {
     fn connect_to_missing_socket_fails() {
         let err = connect_and_attach(Path::new("/tmp/tadterm-no-such-socket-xyz.sock"), "s", 2, 1);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn oneshot_snapshot_search_broadcast_undelete() {
+        use tadd_proto::{SearchMatch, SearchResult, Snapshot};
+        let sock = tmp_sock("oneshot");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen: std::sync::Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let seen_s = seen.clone();
+        let n_conns = 8;
+        let server = thread::spawn(move || {
+            for _ in 0..n_conns {
+                let (stream, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut w = stream;
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let req: Req = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req.id, 1, "one-shot uses id 1");
+                // An event line before the response must be skipped.
+                let ev = tadd_proto::Evt::new("frame", serde_json::json!({"pane": 0}));
+                writeln!(w, "{}", serde_json::to_string(&ev).unwrap()).unwrap();
+                let (resp, rec) = if req.method == "snapshot" && req.params["pane"] == 9 {
+                    (Resp::err(1, "no such pane"), (req.method.clone(), req.params.clone()))
+                } else {
+                    let data = match req.method.as_str() {
+                        "snapshot" => serde_json::to_value(Snapshot {
+                            frame: frame_text("s", 1),
+                            scrollback: vec![vec![CellDto { ch: "A".into(), fg: 0, bg: 0, a: 0 }]],
+                            scrollback_text: "A\nOK".into(),
+                        })
+                        .unwrap(),
+                        "search" => serde_json::to_value(SearchResult {
+                            matches: vec![SearchMatch {
+                                pane: 1,
+                                line: 7,
+                                text: "OK".into(),
+                                scrollback: true,
+                            }],
+                            total: 3,
+                        })
+                        .unwrap(),
+                        _ => serde_json::json!({}),
+                    };
+                    (Resp::ok(1, data), (req.method.clone(), req.params.clone()))
+                };
+                writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                w.flush().unwrap();
+                seen_s.lock().unwrap().push(rec);
+            }
+        });
+        // Writer stream is just a pair (never used by one-shot RPCs).
+        let (writer, _peer) = UnixStream::pair().unwrap();
+        let handle = ClientHandle {
+            writer: Mutex::new(writer),
+            next_id: AtomicU64::new(2),
+            socket: sock.clone(),
+            session: "s".into(),
+        };
+
+        // snapshot
+        let snap = handle.snapshot(1, true).unwrap();
+        assert_eq!(snap.frame.text(), "OK");
+        assert_eq!(snap.scrollback.len(), 1);
+        assert_eq!(snap.scrollback[0][0].ch, "A");
+        assert_eq!(snap.scrollback_text, "A\nOK");
+        // snapshot error is propagated
+        let err = handle.snapshot(9, false).unwrap_err();
+        assert!(err.to_string().contains("no such pane"), "{err}");
+        // search with pane+limit, then defaults (None/None)
+        let res = handle.search("ok", Some(2), Some(50)).unwrap();
+        assert_eq!(res.total, 3);
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!((res.matches[0].pane, res.matches[0].line), (1, 7));
+        assert!(res.matches[0].scrollback);
+        let res2 = handle.search("x", None, None).unwrap();
+        assert_eq!(res2.total, 3);
+        // broadcast set/clear
+        handle.broadcast_set(&[1, 3]).unwrap();
+        handle.broadcast_set(&[]).unwrap();
+        // undelete default (last) and specific pane
+        handle.undelete(None).unwrap();
+        handle.undelete(Some(4)).unwrap();
+        server.join().unwrap();
+
+        let seen = seen.lock().unwrap();
+        let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            methods,
+            vec![
+                "snapshot",
+                "snapshot",
+                "search",
+                "search",
+                "broadcast.set",
+                "broadcast.set",
+                "pane.undelete",
+                "pane.undelete"
+            ]
+        );
+        let find = |i: usize| &seen[i].1;
+        assert_eq!(find(0)["session"], "s");
+        assert_eq!(find(0)["pane"], 1);
+        assert_eq!(find(0)["scrollback"], true);
+        assert_eq!(find(1)["scrollback"], false);
+        assert_eq!(find(2)["query"], "ok");
+        assert_eq!(find(2)["pane"], 2);
+        assert_eq!(find(2)["limit"], 50);
+        assert!(find(3)["pane"].is_null());
+        assert!(find(3)["limit"].is_null());
+        assert_eq!(find(4)["panes"], serde_json::json!([1, 3]));
+        assert_eq!(find(5)["panes"], serde_json::json!([]));
+        assert_eq!(find(6)["session"], "s");
+        assert!(find(6)["pane"].is_null());
+        assert_eq!(find(7)["pane"], 4);
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 }

@@ -194,6 +194,7 @@ fn fallback_world(frame: &Frame, session: &str) -> World {
         camera: Camera::default(),
         focus: Some(frame.pane),
         bookmarks: vec![],
+        broadcast: vec![],
     }
 }
 
@@ -222,6 +223,9 @@ fn write_canvas_shot(
         frame_ms: 0.0,
         clock,
         preview: None,
+        scroll: None,
+        search: None,
+        status: None,
     };
     let (w, h, px) = render_canvas(&mut cache, &st, SHOT_W, SHOT_H);
     write_ppm(out, w, h, &px).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;

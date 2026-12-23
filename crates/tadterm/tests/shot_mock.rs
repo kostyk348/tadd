@@ -79,6 +79,8 @@ fn mock_world() -> World {
         camera: Camera { x: 0.0, y: -1.0, zoom: 1.0 },
         focus: Some(0),
         bookmarks: vec![],
+        // S2: both panes in sync/broadcast mode -> `⇄ SYNC` badge + frame.
+        broadcast: vec![0, 1],
     }
 }
 
@@ -156,8 +158,11 @@ fn shot_against_mock_daemon_renders_2_pane_canvas() {
         let mut methods = Vec::new();
         loop {
             rest.clear();
-            if reader.read_line(&mut rest).unwrap() == 0 {
-                break;
+            match reader.read_line(&mut rest) {
+                Ok(0) => break,
+                Ok(_) => {}
+                // Client closed with unread data (detach reply) -> RST: done.
+                Err(_) => break,
             }
             if let Ok(r) = serde_json::from_str::<Req>(rest.trim()) {
                 let ok = Resp::ok(r.id, serde_json::json!({}));
@@ -222,6 +227,9 @@ fn shot_against_mock_daemon_renders_2_pane_canvas() {
     assert!(has(bg), "pane background color missing");
     assert!(has(blue), "palette blue block missing");
     assert!(has(amber), "amber focus accent missing (HUD/borders)");
+    // Broadcast world: the cyan `⇄ SYNC` badge/frame color must be present.
+    let sync = [(0x2eu8), 0xc9, 0xd9];
+    assert!(has(sync), "sync badge/frame color missing in --shot");
     let non_bg = rgb.chunks_exact(3).filter(|p| *p != bg).count();
     assert!(non_bg > 20_000, "too little content: {non_bg}");
 

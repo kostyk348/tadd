@@ -1,0 +1,387 @@
+//! Plain-text rendering of daemon wire values.
+//!
+//! Everything here works on `serde_json::Value` so the crate stays free of a
+//! `tadd-proto` dependency; unknown/missing fields degrade to placeholders
+//! instead of failing.
+
+use serde_json::Value;
+
+/// Attribute bit marking the continuation cell of a wide character
+/// (mirrors `tadd_vt::attrs::WIDE_CONT`).
+pub const WIDE_CONT: u64 = 1 << 9;
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "none".to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn field(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        None | Some(Value::Null) => "none".to_string(),
+        Some(x) => scalar(x),
+    }
+}
+
+fn field_or(v: &Value, key: &str, default: &str) -> String {
+    match v.get(key) {
+        None | Some(Value::Null) => default.to_string(),
+        Some(x) => scalar(x),
+    }
+}
+
+/// Reconstruct plain text of the visible screen from a wire `Frame`
+/// (trailing blanks trimmed per line, wide-character continuation cells
+/// skipped).
+pub fn frame_text(frame: &Value) -> String {
+    let cols = frame.get("cols").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let rows = frame.get("rows").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let empty: Vec<Value> = Vec::new();
+    let cells = frame
+        .get("cells")
+        .and_then(|v| v.as_array())
+        .unwrap_or(&empty);
+    if cols == 0 || rows == 0 {
+        return String::new();
+    }
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let mut line = String::new();
+        for c in 0..cols {
+            if let Some(cell) = cells.get(r * cols + c) {
+                let attrs = cell.get("a").and_then(|v| v.as_u64()).unwrap_or(0);
+                if attrs & WIDE_CONT != 0 {
+                    continue;
+                }
+                if let Some(ch) = cell.get("ch").and_then(|v| v.as_str()) {
+                    line.push_str(ch);
+                }
+            }
+        }
+        let trimmed = line.trim_end();
+        lines.push(trimmed.to_string());
+    }
+    lines.join("\n")
+}
+
+/// Text of a `Snapshot`: `scrollback_text` when scrollback was requested and
+/// present, otherwise the visible frame.
+pub fn snapshot_text(data: &Value, scrollback: bool) -> String {
+    if scrollback {
+        if let Some(t) = data.get("scrollback_text").and_then(|v| v.as_str()) {
+            if !t.is_empty() {
+                return t.to_string();
+            }
+        }
+    }
+    match data.get("frame") {
+        Some(f) if f.is_object() => frame_text(f),
+        _ => data.to_string(),
+    }
+}
+
+/// Short human summary of a `World` (session, panes, focus, broadcast, camera).
+pub fn world_summary(world: &Value) -> String {
+    let session = field_or(world, "session", "?");
+    let panes = world
+        .get("panes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let focus = field(world, "focus");
+    let broadcast: Vec<String> = world
+        .get("broadcast")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().map(scalar).collect())
+        .unwrap_or_default();
+    let mut out = format!(
+        "session: {session}\npanes: {}\nfocus: {focus}\nbroadcast: [{}]",
+        panes.len(),
+        broadcast.join(", ")
+    );
+    if let Some(cam) = world.get("camera").filter(|c| c.is_object()) {
+        out.push_str(&format!(
+            "\ncamera: x={} y={} zoom={}",
+            field(cam, "x"),
+            field(cam, "y"),
+            field(cam, "zoom")
+        ));
+    }
+    for p in &panes {
+        out.push_str(&format!(
+            "\n  pane {}: x={} y={} {}x{} alive={} shell={} title={}",
+            field(p, "id"),
+            field(p, "x"),
+            field(p, "y"),
+            field_or(p, "cols", "?"),
+            field_or(p, "rows", "?"),
+            field_or(p, "alive", "?"),
+            field_or(p, "shell", ""),
+            field_or(p, "title", "")
+        ));
+    }
+    out
+}
+
+fn clean(s: &str) -> String {
+    let mapped: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if mapped.chars().count() > 60 {
+        mapped.chars().take(60).collect()
+    } else {
+        mapped
+    }
+}
+
+/// Text table of `session.list` output.
+pub fn sessions_table(data: &Value) -> String {
+    let sessions = match data.get("sessions").and_then(|v| v.as_array()) {
+        Some(s) => s,
+        None => return data.to_string(),
+    };
+    if sessions.is_empty() {
+        return "no sessions".to_string();
+    }
+    let rows: Vec<Vec<String>> = sessions
+        .iter()
+        .map(|s| {
+            let cols = s.get("cols").and_then(|v| v.as_u64()).unwrap_or(0);
+            let rows_n = s.get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
+            let alive = s.get("alive").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pid = s.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+            let panes = s.get("panes").and_then(|v| v.as_u64()).unwrap_or(0);
+            let shell = clean(s.get("shell").and_then(|v| v.as_str()).unwrap_or(""));
+            let title = clean(s.get("title").and_then(|v| v.as_str()).unwrap_or(""));
+            vec![
+                clean(s.get("name").and_then(|v| v.as_str()).unwrap_or("")),
+                format!("{cols}x{rows_n}"),
+                alive.to_string(),
+                pid.to_string(),
+                panes.to_string(),
+                shell,
+                title,
+            ]
+        })
+        .collect();
+    let headers: Vec<String> = ["NAME", "SIZE", "ALIVE", "PID", "PANES", "SHELL", "TITLE"]
+        .iter()
+        .map(|h| h.to_string())
+        .collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in &rows {
+        for (i, cell) in r.iter().enumerate() {
+            widths[i] = widths[i].max(cell.chars().count());
+        }
+    }
+    let mut all: Vec<Vec<String>> = vec![headers];
+    all.extend(rows);
+    let mut out = String::new();
+    for (ri, row) in all.iter().enumerate() {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push_str("  ");
+            }
+            out.push_str(cell);
+            if i + 1 < row.len() {
+                let pad = widths[i].saturating_sub(cell.chars().count());
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            }
+        }
+        if ri + 1 < all.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Text for `pane.new` / `split` / `pane.undelete` results:
+/// `pane <id> x=<x> y=<y> cols=<cols> rows=<rows>`.
+pub fn pane_result_text(data: &Value) -> String {
+    let pane_value = data.get("pane").cloned().unwrap_or(Value::Null);
+    let pane_id = pane_value.as_u64();
+    let mut geom: Option<Value> = None;
+    if let Some(panes) = data
+        .get("world")
+        .and_then(|w| w.get("panes"))
+        .and_then(|v| v.as_array())
+    {
+        for p in panes {
+            if p.get("id").and_then(|v| v.as_u64()) == pane_id {
+                geom = Some(p.clone());
+                break;
+            }
+        }
+    }
+    match geom {
+        Some(p) => format!(
+            "pane {} x={} y={} cols={} rows={}",
+            field(&p, "id"),
+            field(&p, "x"),
+            field(&p, "y"),
+            field(&p, "cols"),
+            field(&p, "rows")
+        ),
+        None => format!("pane {}", scalar(&pane_value)),
+    }
+}
+
+/// Text for `search` results: one line per match plus the totals line.
+pub fn search_text(data: &Value) -> String {
+    let matches = data
+        .get("matches")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total = data
+        .get("total")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(matches.len() as u64);
+    let mut out = String::new();
+    for m in &matches {
+        let sb = if m.get("scrollback").and_then(|v| v.as_bool()).unwrap_or(false) {
+            " [SB]"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "pane {} line {}{} {}\n",
+            field(m, "pane"),
+            field(m, "line"),
+            sb,
+            field_or(m, "text", "")
+        ));
+    }
+    out.push_str(&format!("matches: {} (total {total})", matches.len()));
+    out
+}
+
+/// `broadcast: [1, 2]` or `broadcast: off`.
+pub fn broadcast_line(panes: &[u32]) -> String {
+    if panes.is_empty() {
+        "broadcast: off".to_string()
+    } else {
+        let list: Vec<String> = panes.iter().map(|p| p.to_string()).collect();
+        format!("broadcast: [{}]", list.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frame_from(lines: &[&str], cols: usize, rows: usize) -> Value {
+        let mut cells = Vec::new();
+        for r in 0..rows {
+            let chars: Vec<char> = lines.get(r).copied().unwrap_or("").chars().collect();
+            for c in 0..cols {
+                let ch = chars.get(c).copied().unwrap_or(' ');
+                cells.push(json!({"ch": ch.to_string(), "fg": 0, "bg": 0, "a": 0}));
+            }
+        }
+        json!({"cols": cols, "rows": rows, "cells": cells})
+    }
+
+    #[test]
+    fn frame_text_trims_trailing_blanks() {
+        let f = frame_from(&["$ echo hi", "hi", "$"], 20, 3);
+        assert_eq!(frame_text(&f), "$ echo hi\nhi\n$");
+    }
+
+    #[test]
+    fn frame_text_skips_wide_cont_cells() {
+        let mut cells = Vec::new();
+        // cols=4 rows=1: 'Ж' + continuation + 'x' + ' '
+        cells.push(json!({"ch": "Ж", "fg": 0, "bg": 0, "a": 1 << 8}));
+        cells.push(json!({"ch": "Ж", "fg": 0, "bg": 0, "a": WIDE_CONT}));
+        cells.push(json!({"ch": "x", "fg": 0, "bg": 0, "a": 0}));
+        cells.push(json!({"ch": " ", "fg": 0, "bg": 0, "a": 0}));
+        let f = json!({"cols": 4, "rows": 1, "cells": cells});
+        assert_eq!(frame_text(&f), "Жx");
+    }
+
+    #[test]
+    fn frame_text_survives_garbage() {
+        assert_eq!(frame_text(&json!({})), "");
+        assert_eq!(frame_text(&json!({"cols": 3, "rows": 1})), "");
+        assert_eq!(frame_text(&json!({"cols": 2, "rows": 1, "cells": [{"ch": "a"}]})), "a");
+    }
+
+    #[test]
+    fn snapshot_text_prefers_scrollback_when_requested() {
+        let f = frame_from(&["screen"], 10, 1);
+        let snap = json!({"frame": f, "scrollback_text": "old\nscreen"});
+        assert_eq!(snapshot_text(&snap, true), "old\nscreen");
+        assert_eq!(snapshot_text(&snap, false), "screen");
+        let no_sb = json!({"frame": snap["frame"], "scrollback_text": ""});
+        assert_eq!(snapshot_text(&no_sb, true), "screen");
+    }
+
+    #[test]
+    fn world_summary_lists_panes() {
+        let w = json!({
+            "session": "main",
+            "panes": [
+                {"id": 0, "x": 0, "y": 0, "cols": 80, "rows": 24, "alive": true, "shell": "/bin/sh", "title": "sh"},
+                {"id": 1, "x": 80, "y": 0, "cols": 80, "rows": 24, "alive": false, "shell": "/bin/fish", "title": "fish"}
+            ],
+            "focus": 1,
+            "broadcast": [0, 1],
+            "camera": {"x": 0.5, "y": 0.0, "zoom": 1.0}
+        });
+        let s = world_summary(&w);
+        assert!(s.contains("session: main"));
+        assert!(s.contains("panes: 2"));
+        assert!(s.contains("focus: 1"));
+        assert!(s.contains("broadcast: [0, 1]"));
+        assert!(s.contains("pane 0: x=0 y=0 80x24 alive=true"));
+        assert!(s.contains("pane 1: x=80 y=0 80x24 alive=false shell=/bin/fish title=fish"));
+    }
+
+    #[test]
+    fn sessions_table_has_header_and_rows() {
+        let d = json!({"sessions": [
+            {"name": "main", "cols": 80, "rows": 24, "alive": true, "pid": 42, "shell": "/bin/sh", "title": "sh", "panes": 1},
+            {"name": "work", "cols": 100, "rows": 30, "alive": false, "pid": 7, "shell": "/bin/fish", "title": "fish", "panes": 3}
+        ]});
+        let t = sessions_table(&d);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("NAME"));
+        assert!(lines[1].contains("main") && lines[1].contains("80x24") && lines[1].contains("true"));
+        assert!(lines[2].contains("work") && lines[2].contains("100x30") && lines[2].contains("fish"));
+        assert_eq!(sessions_table(&json!({"sessions": []})), "no sessions");
+    }
+
+    #[test]
+    fn pane_result_text_reads_geometry_from_world() {
+        let d = json!({"pane": 1, "world": {"panes": [{"id": 0, "x": 0, "y": 0, "cols": 80, "rows": 24}, {"id": 1, "x": 80, "y": 0, "cols": 80, "rows": 24}]}});
+        assert_eq!(pane_result_text(&d), "pane 1 x=80 y=0 cols=80 rows=24");
+        assert_eq!(pane_result_text(&json!({"pane": 3})), "pane 3");
+    }
+
+    #[test]
+    fn search_text_marks_scrollback_and_total() {
+        let d = json!({"matches": [
+            {"pane": 0, "line": 3, "text": "echo HELLO-42", "scrollback": true},
+            {"pane": 1, "line": 5, "text": "HELLO-42", "scrollback": false}
+        ], "total": 9});
+        let t = search_text(&d);
+        assert_eq!(
+            t,
+            "pane 0 line 3 [SB] echo HELLO-42\npane 1 line 5 HELLO-42\nmatches: 2 (total 9)"
+        );
+    }
+
+    #[test]
+    fn broadcast_line_formats_empty_and_list() {
+        assert_eq!(broadcast_line(&[]), "broadcast: off");
+        assert_eq!(broadcast_line(&[1, 3]), "broadcast: [1, 3]");
+    }
+}

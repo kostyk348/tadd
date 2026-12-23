@@ -45,7 +45,7 @@
 use serde::{Deserialize, Serialize};
 use tadd_vt::{Color, Screen};
 
-pub const PROTO_VERSION: u32 = 2;
+pub const PROTO_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------- envelopes
 
@@ -283,6 +283,10 @@ pub struct World {
     pub camera: Camera,
     pub focus: Option<u32>,
     pub bookmarks: Vec<Bookmark>,
+    /// Panes whose PTY receives a copy of every `input` sent to any pane in
+    /// this list (tmux synchronize-panes / broadcast mode). Empty = off.
+    #[serde(default)]
+    pub broadcast: Vec<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -536,4 +540,95 @@ pub struct SplitParams {
     pub cwd: Option<String>,
     #[serde(default)]
     pub argv: Option<Vec<String>>,
+}
+
+// ---------------------------------------------------------------- S2: sessions max
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BroadcastSetParams {
+    pub session: String,
+    /// Pane ids in the broadcast set; empty disables broadcast. Unknown ids -> error.
+    #[serde(default)]
+    pub panes: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SearchParams {
+    pub session: String,
+    /// Restrict to one pane; None = all panes of the session.
+    #[serde(default)]
+    pub pane: Option<u32>,
+    /// Case-insensitive substring.
+    pub query: String,
+    /// Max matches (default 200, clamped to 1000).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SearchMatch {
+    pub pane: u32,
+    /// 0-based line index in `scrollback ++ screen` (see `scrollback` flag).
+    pub line: u32,
+    pub text: String,
+    /// true when the line is in the pane's scrollback (not on the current screen).
+    #[serde(default)]
+    pub scrollback: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SearchResult {
+    pub matches: Vec<SearchMatch>,
+    /// Total matches found (may exceed `matches.len()` when limited).
+    pub total: u32,
+}
+
+/// One pane of a recipe (`taddctl up FILE.toml`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct RecipePane {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    /// Command line typed into the pane after spawn (text + Enter).
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Recipe {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional camera pose to apply after building the world.
+    #[serde(default)]
+    pub camera: Option<Camera>,
+    pub panes: Vec<RecipePane>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RecipeApplyParams {
+    /// Session to rebuild; None = "main".
+    #[serde(default)]
+    pub session: Option<String>,
+    pub recipe: Recipe,
+}
+
+/// Undo close: re-create the most recently closed pane (or a specific one by id)
+/// with its last screen + scrollback restored and a fresh shell/argv attached.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct PaneUndeleteParams {
+    pub session: String,
+    /// Closed pane id; None = the most recently closed pane of the session.
+    #[serde(default)]
+    pub pane: Option<u32>,
 }

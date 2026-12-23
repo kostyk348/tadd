@@ -160,6 +160,7 @@ fn main() {
         shell: default_shell.clone(),
         state_path: state_str.clone(),
         suspend_persist: false,
+        last_screens_save: None,
     }));
 
     // Restore the persisted world (if any) instead of spawning a fresh main.

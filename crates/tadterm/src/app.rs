@@ -14,10 +14,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use tadd_proto::{Camera, Frame, PaneInfo, Stats, World};
+use tadd_proto::{Bookmark, Camera, Frame, PaneInfo, SearchMatch, Stats, World};
 
 use crate::canvas::{render_canvas, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
+use crate::copyview::{cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, SearchOverlay};
 use crate::font::Font;
 use crate::keys::{encode_key, is_prefix_key, prefix_command, PrefixCmd};
 use crate::layout::{
@@ -93,6 +94,14 @@ pub struct Model {
     base_ch: u32,
     base_px: f32,
     title: String,
+    /// S2: active copy/scroll view (`[`).
+    scroll: Option<CopyView>,
+    /// S2: `/` search overlay.
+    search: Option<SearchOverlay>,
+    /// S2: transient bottom-left status (bookmark name, errors).
+    status: Option<(String, Instant)>,
+    /// S2: next bookmark to jump to on `B`.
+    bookmark_idx: usize,
 }
 
 impl Model {
@@ -152,6 +161,38 @@ impl Model {
         }
         self.world.focus = Some(id);
     }
+
+    fn set_status(&mut self, s: impl Into<String>) {
+        self.status = Some((s.into(), Instant::now()));
+    }
+
+    /// Transient status shown for 3 seconds (bookmark names, errors).
+    fn status_text(&self) -> Option<&str> {
+        self.status
+            .as_ref()
+            .and_then(|(s, t)| if t.elapsed() < Duration::from_secs(3) { Some(s.as_str()) } else { None })
+    }
+}
+
+/// Modifier-only keys never complete a prefix command.
+fn is_modifier_key(k: &Key) -> bool {
+    matches!(
+        k,
+        Key::Named(
+            NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::CapsLock
+                | NamedKey::Control
+                | NamedKey::Fn
+                | NamedKey::FnLock
+                | NamedKey::Meta
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+                | NamedKey::Shift
+                | NamedKey::Super
+                | NamedKey::Symbol
+        )
+    )
 }
 
 pub struct App {
@@ -227,6 +268,10 @@ impl App {
             base_ch,
             base_px,
             title: start.title,
+            scroll: None,
+            search: None,
+            status: None,
+            bookmark_idx: 0,
         };
         App { model, cache, theme: start.theme, client: start.client, win: None }
     }
@@ -262,6 +307,9 @@ impl App {
                 frame_ms: self.model.frame_ms,
                 clock,
                 preview: self.model.preview,
+                scroll: self.model.scroll.as_ref(),
+                search: self.model.search.as_ref(),
+                status: self.model.status_text(),
             };
             render_canvas(&mut self.cache, &state, fw, fh)
         };
@@ -294,6 +342,11 @@ impl App {
                 self.model.world = w;
                 let ids: Vec<u32> = self.model.world.panes.iter().map(|p| p.id).collect();
                 self.model.frames.retain(|id, _| ids.contains(id));
+                if let Some(cv) = &self.model.scroll {
+                    if !ids.contains(&cv.pane) {
+                        self.model.scroll = None;
+                    }
+                }
                 // Accept the server camera only when not dragging and no unsent
                 // local camera change is pending (prevents ping-pong).
                 if self.model.drag.is_none()
@@ -366,6 +419,159 @@ impl App {
         }
     }
 
+    /// `prefix [` — enter copy/scroll view of `pane` from `snapshot(pane, true)`.
+    /// Without a client (demo), fall back to the cached frame (no scrollback).
+    fn enter_scroll(&mut self, pane: u32) {
+        if self.client.is_some() {
+            let snap = match self.client.as_ref().map(|c| c.snapshot(pane, true)) {
+                Some(Ok(s)) => s,
+                Some(Err(e)) => {
+                    self.model.set_status(format!("scroll: {e}"));
+                    return;
+                }
+                None => return,
+            };
+            self.model.scroll = Some(CopyView::from_snapshot(pane, &snap.scrollback, &snap.frame));
+            self.model.search = None;
+            self.model.prefix_pending = false;
+            return;
+        }
+        if let Some(frame) = self.model.frames.get(&pane).cloned() {
+            self.model.scroll = Some(CopyView::from_snapshot(pane, &[], &frame));
+            self.model.search = None;
+            self.model.prefix_pending = false;
+        }
+    }
+
+    /// `/` results: Enter on a match — focus that pane (local + server),
+    /// snapshot it and open the copy view centered on the matching line.
+    fn jump_to_match(&mut self, m: SearchMatch) {
+        self.model.search = None;
+        self.model.focus_pane_local(m.pane);
+        if let Some(c) = &self.client {
+            let _ = c.focus(m.pane);
+        }
+        let snap = if self.client.is_some() {
+            match self.client.as_ref().map(|c| c.snapshot(m.pane, true)) {
+                Some(Ok(s)) => Some(s),
+                Some(Err(e)) => {
+                    self.model.set_status(format!("jump: {e}"));
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut cv = if let Some(s) = snap {
+            Some(CopyView::from_snapshot(m.pane, &s.scrollback, &s.frame))
+        } else if self.client.is_none() {
+            self.model
+                .frames
+                .get(&m.pane)
+                .cloned()
+                .map(|f| CopyView::from_snapshot(m.pane, &[], &f))
+        } else {
+            None
+        };
+        if let Some(cv) = cv.as_mut() {
+            cv.jump_to_line(m.line as usize);
+            self.model.scroll = Some(cv.clone());
+        }
+    }
+
+    /// Enter in `/` input: run `search(query, None, Some(100))`.
+    fn submit_search(&mut self) {
+        let Some(query) = self.model.search.as_ref().map(|o| o.query.clone()) else { return };
+        if query.trim().is_empty() {
+            if let Some(ov) = self.model.search.as_mut() {
+                ov.set_no_matches();
+            }
+            return;
+        }
+        let res = match &self.client {
+            Some(c) => match c.search(&query, None, Some(100)) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    self.model.set_status(format!("search: {e}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(ov) = self.model.search.as_mut() {
+            match res {
+                Some(r) => ov.set_results(r),
+                None => ov.set_no_matches(),
+            }
+        }
+    }
+
+    /// `prefix s`: toggle broadcast for the focused pane's cluster.
+    fn toggle_sync(&mut self) {
+        let Some(focus) = self.model.focused() else { return };
+        let Some(next) = toggle_cluster_broadcast(
+            &self.model.world.panes,
+            Some(focus),
+            &self.model.world.broadcast,
+        ) else {
+            return;
+        };
+        if let Some(c) = &self.client {
+            if let Err(e) = c.broadcast_set(&next) {
+                self.model.set_status(format!("sync: {e}"));
+                return;
+            }
+        }
+        self.model.world.broadcast = next;
+    }
+
+    /// `prefix b`: bookmark the current camera as the next free `bN`.
+    fn bookmark_add(&mut self) {
+        let name = next_bookmark_name(&self.model.world.bookmarks);
+        let cam = self.model.camera;
+        if let Some(c) = &self.client {
+            if let Err(e) = c.bookmark_add(&name, cam.x, cam.y, cam.zoom) {
+                self.model.set_status(format!("bookmark: {e}"));
+                return;
+            }
+        }
+        self.model.world.bookmarks.retain(|b| b.name != name);
+        self.model
+            .world
+            .bookmarks
+            .push(Bookmark { name: name.clone(), x: cam.x, y: cam.y, zoom: cam.zoom });
+        self.model.set_status(format!("bookmark {name}"));
+    }
+
+    /// `prefix B`: jump to the next bookmark (camera = bookmark pose + camera.set).
+    fn bookmark_next(&mut self) {
+        let Some((next_idx, bm)) =
+            cycle_bookmark(&self.model.world.bookmarks, self.model.bookmark_idx).map(|(i, b)| (i, b.clone()))
+        else {
+            self.model.set_status("no bookmarks");
+            return;
+        };
+        self.model.bookmark_idx = next_idx;
+        let cam = Camera { x: bm.x, y: bm.y, zoom: bm.zoom };
+        self.model.camera = cam;
+        self.model.camera_dirty_at = None;
+        self.model.present = None;
+        if let Some(c) = &self.client {
+            let _ = c.camera_set(cam.x, cam.y, cam.zoom);
+        }
+        self.model.set_status(format!("bookmark {}", bm.name));
+    }
+
+    /// `prefix u`: undelete the last closed pane (server sends layout + frame).
+    fn undelete_last(&mut self) {
+        if let Some(c) = &self.client {
+            if let Err(e) = c.undelete(None) {
+                self.model.set_status(format!("undelete: {e}"));
+            }
+        }
+    }
+
     fn apply_prefix(&mut self, cmd: Option<PrefixCmd>, w: u32, h: u32) {
         let Some(cmd) = cmd else { return };
         let focus = self.model.focused();
@@ -411,8 +617,110 @@ impl App {
                 self.model.zoom_to(w, h, z, None);
             }
             PrefixCmd::Help => self.model.help = true,
+            PrefixCmd::ScrollView => {
+                if let Some(id) = focus {
+                    self.enter_scroll(id);
+                }
+            }
+            PrefixCmd::Search => {
+                self.model.scroll = None;
+                self.model.search = Some(SearchOverlay::new());
+            }
+            PrefixCmd::Sync => self.toggle_sync(),
+            PrefixCmd::BookmarkAdd => self.bookmark_add(),
+            PrefixCmd::BookmarkNext => self.bookmark_next(),
+            PrefixCmd::Undelete => self.undelete_last(),
             PrefixCmd::Cancel => {}
         }
+    }
+
+    /// Keys while the copy/scroll view is active (never reach the PTY).
+    fn scroll_key(&mut self, logical: &Key) -> bool {
+        let Some(cv) = self.model.scroll.as_mut() else { return false };
+        let mut exit = false;
+        match logical {
+            Key::Named(NamedKey::ArrowUp) => cv.scroll(-1),
+            Key::Named(NamedKey::ArrowDown) => cv.scroll(1),
+            Key::Named(NamedKey::PageUp) => cv.page(-1),
+            Key::Named(NamedKey::PageDown) => cv.page(1),
+            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) => exit = true,
+            Key::Character(s) if s == "k" => cv.scroll(-1),
+            Key::Character(s) if s == "j" => cv.scroll(1),
+            Key::Character(s) if s == "g" => cv.to_top(),
+            Key::Character(s) if s == "G" => cv.to_bottom(),
+            Key::Character(s) if s == "q" => exit = true,
+            _ => {}
+        }
+        if exit {
+            self.model.scroll = None;
+        }
+        true
+    }
+
+    /// Keys while the `/` search overlay is open (never reach the PTY).
+    fn search_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(input) = self.model.search.as_ref().map(|o| o.input) else { return false };
+        if input {
+            match &event.logical_key {
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(ov) = self.model.search.as_mut() {
+                        ov.backspace();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => self.submit_search(),
+                Key::Named(NamedKey::Escape) => self.model.search = None,
+                _ => {
+                    let text = event.text.as_ref().map(|s| s.to_string()).or_else(|| match &event.logical_key {
+                        Key::Character(s) => Some(s.to_string()),
+                        Key::Named(NamedKey::Space) => Some(" ".to_string()),
+                        _ => None,
+                    });
+                    if let Some(t) = text {
+                        if let Some(ov) = self.model.search.as_mut() {
+                            for ch in t.chars() {
+                                if !ch.is_control() {
+                                    ov.typed(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        // Results list: j/k/arrows select, Enter jumps, Esc closes.
+        let mut jump: Option<SearchMatch> = None;
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.model.search = None,
+            Key::Named(NamedKey::ArrowDown) => {
+                if let Some(ov) = self.model.search.as_mut() {
+                    ov.move_selection(1);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if let Some(ov) = self.model.search.as_mut() {
+                    ov.move_selection(-1);
+                }
+            }
+            Key::Character(s) if s == "j" => {
+                if let Some(ov) = self.model.search.as_mut() {
+                    ov.move_selection(1);
+                }
+            }
+            Key::Character(s) if s == "k" => {
+                if let Some(ov) = self.model.search.as_mut() {
+                    ov.move_selection(-1);
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                jump = self.model.search.as_ref().and_then(|o| o.selected_match()).cloned();
+            }
+            _ => {}
+        }
+        if let Some(m) = jump {
+            self.jump_to_match(m);
+        }
+        true
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
@@ -452,7 +760,27 @@ impl App {
             }
             _ => {}
         }
+        // S2 modal modes: scroll/copy view and search overlay consume keys.
+        if self.model.scroll.is_some() {
+            self.scroll_key(&event.logical_key);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        if self.model.search.is_some() {
+            self.search_key(event);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
         if self.model.prefix_pending {
+            // Pure modifier presses (Shift for `?`, AltGraph for `[` on some
+            // layouts) are not the command key: keep the prefix pending.
+            if is_modifier_key(&event.logical_key) {
+                return;
+            }
             self.model.prefix_pending = false;
             self.apply_prefix(prefix_command(&event.logical_key), w, h);
             if let Some(st) = &self.win {
@@ -689,6 +1017,23 @@ impl App {
             MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
         };
         if dy.abs() < f32::EPSILON {
+            return;
+        }
+        // S2: wheel scrolls the copy view / moves the search results selection.
+        if let Some(ov) = self.model.search.as_mut() {
+            if !ov.input && !ov.matches().is_empty() {
+                ov.move_selection(-(dy.round() as i32));
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+        }
+        if let Some(cv) = self.model.scroll.as_mut() {
+            cv.scroll(-(dy * 3.0).round() as i32);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
             return;
         }
         let (ctrl, shift) = self

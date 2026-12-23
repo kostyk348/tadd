@@ -6,10 +6,11 @@ members = [
     "crates/tadd",
     "crates/taddctl",
     "crates/tadterm",
+    "crates/tadd-mcp",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["kostyk348"]
@@ -27,6 +28,7 @@ winit = "0.30"
 softbuffer = "0.4"
 ab_glyph = "0.2"
 raw-window-handle = "0.6"
+toml = "0.8"
 
 [profile.release]
 opt-level = 2

@@ -270,6 +270,34 @@ pub fn render_frame_ex(
     theme: &Theme,
     show_cursor: bool,
 ) -> (u32, u32, Vec<u32>) {
+    render_frame_opts(frame, font, cell_w, cell_h, theme, show_cursor, None)
+}
+
+/// Like [`render_frame_ex`], but row `highlight.0` has every cell background
+/// blended towards the accent color `highlight.1` (scroll/copy view highlight).
+#[allow(clippy::too_many_arguments)]
+pub fn render_frame_hl(
+    frame: &Frame,
+    font: &Font,
+    cell_w: u32,
+    cell_h: u32,
+    theme: &Theme,
+    show_cursor: bool,
+    highlight: Option<(usize, u32)>,
+) -> (u32, u32, Vec<u32>) {
+    render_frame_opts(frame, font, cell_w, cell_h, theme, show_cursor, highlight)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_frame_opts(
+    frame: &Frame,
+    font: &Font,
+    cell_w: u32,
+    cell_h: u32,
+    theme: &Theme,
+    show_cursor: bool,
+    highlight: Option<(usize, u32)>,
+) -> (u32, u32, Vec<u32>) {
     let cols = frame.cols as u32;
     let rows = frame.rows as u32;
     if cols == 0 || rows == 0 || cell_w == 0 || cell_h == 0 {
@@ -313,6 +341,11 @@ pub fn render_frame_ex(
             }
             if reverse {
                 std::mem::swap(&mut fg, &mut bg);
+            }
+            if let Some((hr, hc)) = highlight {
+                if row as usize == hr {
+                    bg = lerp(bg, hc, 0.35);
+                }
             }
 
             fill_rect(&mut buf, w, h, x, y, span, cell_h, bg);
@@ -649,5 +682,37 @@ mod tests {
         f.cols = 0;
         let (w, h, px) = render_frame(&f, &font, font.cell_w, font.cell_h, &Theme::calm());
         assert_eq!((w, h, px.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn highlight_row_blends_bg_and_cursor_can_be_hidden() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let mut frame = demo_frame("calm");
+        frame.cursor = [2, 3];
+        frame.cursor_visible = true;
+        let (w, _h, off) = render_frame_hl(&frame, &font, font.cell_w, font.cell_h, &theme, false, None);
+        let (_, _, on) = render_frame_hl(&frame, &font, font.cell_w, font.cell_h, &theme, true, None);
+        assert_ne!(off, on, "show_cursor must matter when cursor_visible");
+        let cx = (3 * font.cell_w + font.cell_w - 1) as usize;
+        let cy = (2 * font.cell_h + font.cell_h - 1) as usize;
+        assert_eq!(on[cy * w as usize + cx], theme.cursor);
+        assert_ne!(off[cy * w as usize + cx], theme.cursor, "cursor hidden when show_cursor=false");
+        // Highlight row 4 only: last column is blank so the only change is bg.
+        let (_, _, hl) = render_frame_hl(
+            &frame,
+            &font,
+            font.cell_w,
+            font.cell_h,
+            &theme,
+            false,
+            Some((4, theme.cursor)),
+        );
+        assert_ne!(off, hl, "highlight must change the image");
+        let lx = ((frame.cols as u32 - 1) * font.cell_w + 1) as usize;
+        let hy = (4 * font.cell_h + 1) as usize;
+        let oy = 1usize;
+        assert_ne!(hl[hy * w as usize + lx], off[hy * w as usize + lx], "row 4 bg blended");
+        assert_eq!(hl[oy * w as usize + lx], off[oy * w as usize + lx], "row 0 untouched");
     }
 }

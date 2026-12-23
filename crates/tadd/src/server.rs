@@ -58,6 +58,27 @@ pub struct Pane {
     pub dirty: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ClosedPane {
+    pub id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub shell: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default)]
+    pub scrollback_lines: usize,
+}
+
 pub struct Session {
     pub name: String,
     pub panes: BTreeMap<u32, Pane>,
@@ -65,6 +86,9 @@ pub struct Session {
     pub camera: Camera,
     pub focus: Option<u32>,
     pub bookmarks: Vec<Bookmark>,
+    pub broadcast: Vec<u32>,
+    /// Undo-close snapshots, oldest first (max 8).
+    pub closed: Vec<ClosedPane>,
     pub subscribers: Vec<(u64, mpsc::Sender<Out>)>,
 }
 
@@ -77,6 +101,8 @@ impl Session {
             camera: Camera::default(),
             focus: None,
             bookmarks: Vec::new(),
+            broadcast: Vec::new(),
+            closed: Vec::new(),
             subscribers: Vec::new(),
         }
     }
@@ -110,6 +136,8 @@ pub struct ServerState {
     pub state_path: String,
     /// True while restoring from disk (or before initial setup): suppress writes.
     pub suspend_persist: bool,
+    /// Last time the `<state>.screens.json` sidecar was written.
+    pub last_screens_save: Option<Instant>,
 }
 
 pub type Shared = Arc<Mutex<ServerState>>;
@@ -151,6 +179,7 @@ pub fn world_of(s: &Session) -> World {
         camera: s.camera,
         focus: s.focus,
         bookmarks: s.bookmarks.clone(),
+        broadcast: s.broadcast.clone(),
     }
 }
 
@@ -363,7 +392,7 @@ pub fn create_session(
             return Err(format!("session '{name}' already exists"));
         }
         st.sessions.insert(name.clone(), sess);
-        persist_all(&st);
+        persist_all(&mut st, false);
     }
     start_reader(shared, name.clone(), 0, master, pid);
     Ok(name)
@@ -408,7 +437,17 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
     loop {
         // 1. Child exited?
         if let Some(code) = reap(pid) {
-            finish_pane(&shared, &name, pane_id, code);
+            let owned = {
+                let st = lock_state(&shared);
+                st.sessions
+                    .get(&name)
+                    .and_then(|s| s.panes.get(&pane_id))
+                    .map(|p| p.pid == pid)
+                    .unwrap_or(false)
+            };
+            if owned {
+                finish_pane(&shared, &name, pane_id, code);
+            }
             unsafe {
                 libc::close(master);
             }
@@ -420,7 +459,7 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
         let poll_ms: Option<i32> = {
             let st = lock_state(&shared);
             match st.sessions.get(&name).and_then(|s| s.panes.get(&pane_id)) {
-                Some(p) => {
+                Some(p) if p.pid == pid => {
                     if p.dirty {
                         let elapsed = now.saturating_duration_since(p.last_sent);
                         if elapsed >= FRAME_INTERVAL {
@@ -433,7 +472,7 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
                         Some(20)
                     }
                 }
-                None => None,
+                _ => None,
             }
         };
         let timeout_ms = match poll_ms {
@@ -473,6 +512,32 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
                 };
                 if n > 0 {
                     let mut st = lock_state(&shared);
+                    let owned = st
+                        .sessions
+                        .get(&name)
+                        .and_then(|s| s.panes.get(&pane_id))
+                        .map(|p| p.pid == pid)
+                        .unwrap_or(false);
+                    if !owned {
+                        // Pane closed or replaced (same id, new process): stop
+                        // touching the world and release this old PTY.
+                        drop(st);
+                        for _ in 0..100 {
+                            if reap(pid).is_some() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            libc::kill(-pid, libc::SIGHUP);
+                        }
+                        let _ = reap_wait(pid);
+                        unsafe {
+                            libc::close(master);
+                        }
+                        return;
+                    }
                     let mut bell = false;
                     let mut title_changed = false;
                     if let Some(s) = st.sessions.get_mut(&name) {
@@ -544,10 +609,10 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
         } else if pr == 0 {
             let mut st = lock_state(&shared);
             let need = match st.sessions.get(&name).and_then(|s| s.panes.get(&pane_id)) {
-                Some(p) => {
+                Some(p) if p.pid == pid => {
                     p.dirty && p.last_sent.elapsed() >= FRAME_INTERVAL
                 }
-                None => false,
+                _ => false,
             };
             if need {
                 if let Some(s) = st.sessions.get_mut(&name) {
@@ -577,7 +642,7 @@ fn broadcast_layout(st: &mut ServerState, name: &str) {
         let evt = Evt::new("layout", serde_json::to_value(&world).unwrap_or(Value::Null));
         send_evt(s, &evt);
     }
-    persist_all(st);
+    persist_all(st, false);
 }
 
 /// Broadcast `layout` and reply with the fresh `World`.
@@ -606,6 +671,10 @@ struct PersistSession {
     #[serde(default)]
     bookmarks: Vec<Bookmark>,
     #[serde(default)]
+    broadcast: Vec<u32>,
+    #[serde(default)]
+    undo: Vec<ClosedPane>,
+    #[serde(default)]
     panes: Vec<PersistPane>,
 }
 
@@ -629,7 +698,7 @@ struct PersistPane {
     argv: Option<Vec<String>>,
 }
 
-fn persist_all(st: &ServerState) {
+fn persist_all(st: &mut ServerState, force_screens: bool) {
     if st.suspend_persist {
         return;
     }
@@ -642,6 +711,8 @@ fn persist_all(st: &ServerState) {
             camera: s.camera,
             focus: s.focus,
             bookmarks: s.bookmarks.clone(),
+            broadcast: s.broadcast.clone(),
+            undo: s.closed.clone(),
             panes: s
                 .panes
                 .values()
@@ -674,6 +745,92 @@ fn persist_all(st: &ServerState) {
     if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    persist_screens(st, force_screens);
+}
+
+/// Maximum lines kept per pane in the screens sidecar / undo snapshots.
+const SCREEN_TAIL_LINES: usize = 2000;
+
+/// Plain-text tail of scrollback++screen plus how many of those lines are scrollback.
+fn screen_snapshot(screen: &Screen) -> (Vec<String>, usize) {
+    let text = screen.text_with_scrollback();
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let sb = screen.scrollback_len();
+    let mut sb_after = sb.min(lines.len());
+    if lines.len() > SCREEN_TAIL_LINES {
+        let drop = lines.len() - SCREEN_TAIL_LINES;
+        lines.drain(0..drop);
+        sb_after = sb_after.saturating_sub(drop);
+    }
+    (lines, sb_after)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScreensFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    screens: BTreeMap<String, BTreeMap<String, ScreenSnap>>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct ScreenSnap {
+    #[serde(default)]
+    scrollback_lines: usize,
+    #[serde(default)]
+    lines: Vec<String>,
+}
+
+/// Write `<state>.screens.json` atomically (tmp+rename), throttled to ~500 ms
+/// unless `force` is set (SIGTERM path).
+fn persist_screens(st: &mut ServerState, force: bool) {
+    if st.suspend_persist {
+        return;
+    }
+    let now = Instant::now();
+    if !force {
+        if let Some(prev) = st.last_screens_save {
+            if now.saturating_duration_since(prev) < Duration::from_millis(500) {
+                return;
+            }
+        }
+    }
+    let mut file = ScreensFile {
+        version: 1,
+        screens: BTreeMap::new(),
+    };
+    for (name, s) in st.sessions.iter() {
+        let mut panes: BTreeMap<String, ScreenSnap> = BTreeMap::new();
+        for (id, p) in s.panes.iter() {
+            let (lines, scrollback_lines) = screen_snapshot(&p.screen);
+            panes.insert(
+                id.to_string(),
+                ScreenSnap {
+                    scrollback_lines,
+                    lines,
+                },
+            );
+        }
+        if !panes.is_empty() {
+            file.screens.insert(name.clone(), panes);
+        }
+    }
+    let mut bytes = match serde_json::to_vec(&file) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    bytes.push(b'\n');
+    let path = PathBuf::from(format!("{}.screens.json", st.state_path));
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    st.last_screens_save = Some(now);
 }
 
 /// Restore sessions/panes from the state file. Returns the number of sessions restored
@@ -692,6 +849,15 @@ pub fn restore_from_disk(shared: &Shared) -> Result<usize, String> {
     if file.version != 0 && file.version != 1 {
         return Err(format!("unsupported state version {}", file.version));
     }
+    // Optional screens sidecar (`<state>.screens.json`) for cold scrollback restore.
+    let screens_path = format!("{state_path}.screens.json");
+    let screens: ScreensFile = std::fs::read_to_string(&screens_path)
+        .ok()
+        .and_then(|d| serde_json::from_str::<ScreensFile>(&d).ok())
+        .unwrap_or(ScreensFile {
+            version: 1,
+            screens: BTreeMap::new(),
+        });
     let prev_suspend = {
         let mut st = lock_state(shared);
         let p = st.suspend_persist;
@@ -705,6 +871,12 @@ pub fn restore_from_disk(shared: &Shared) -> Result<usize, String> {
         let mut sess = Session::new(&name);
         sess.camera = ps.camera;
         sess.bookmarks = ps.bookmarks.clone();
+        sess.closed = ps.undo;
+        if sess.closed.len() > 8 {
+            let drop = sess.closed.len() - 8;
+            sess.closed.drain(0..drop);
+        }
+        sess.broadcast = ps.broadcast.clone();
         let mut max_id: Option<u32> = None;
         for (i, pp) in ps.panes.into_iter().enumerate() {
             let id = pp.id.unwrap_or(i as u32);
@@ -726,7 +898,14 @@ pub fn restore_from_disk(shared: &Shared) -> Result<usize, String> {
                 &default_shell,
                 &sock_path,
             ) {
-                Ok(pane) => {
+                Ok(mut pane) => {
+                    if let Some(snap) = screens
+                        .screens
+                        .get(&name)
+                        .and_then(|m| m.get(&id.to_string()))
+                    {
+                        pane.screen.restore_lines(&snap.lines, snap.scrollback_lines);
+                    }
                     max_id = Some(max_id.map_or(id, |m| m.max(id)));
                     sess.panes.insert(id, pane);
                 }
@@ -745,6 +924,10 @@ pub fn restore_from_disk(shared: &Shared) -> Result<usize, String> {
             }
         }
         sess.next_pane_id = max_id.map_or(0, |m| m + 1);
+        sess.broadcast
+            .retain(|id| sess.panes.contains_key(id));
+        let mut seen = HashSet::new();
+        sess.broadcast.retain(|id| seen.insert(*id));
         sess.focus = ps
             .focus
             .filter(|f| sess.panes.contains_key(f))
@@ -1017,7 +1200,7 @@ pub fn shutdown(shared: &Shared) {
     // Persist the world before tearing processes down (SIGTERM path).
     let mut st = st;
     st.suspend_persist = false;
-    persist_all(&st);
+    persist_all(&mut st, true);
     for (_, s) in st.sessions.iter() {
         for (_, p) in s.panes.iter() {
             if p.alive && p.pid > 0 {
@@ -1096,6 +1279,7 @@ fn handle_conn(shared: Shared, stream: UnixStream) {
                     Reply {
                         resp: Resp::err(id, format!("bad request: {e}")),
                         attach: None,
+                        post: Vec::new(),
                     }
                 }
             },
@@ -1104,6 +1288,7 @@ fn handle_conn(shared: Shared, stream: UnixStream) {
                 Reply {
                     resp: Resp::err(0, format!("bad json: {e}")),
                     attach: None,
+                    post: Vec::new(),
                 }
             }
         };
@@ -1117,7 +1302,13 @@ fn handle_conn(shared: Shared, stream: UnixStream) {
             let mut st = lock_state(&shared);
             if let Some(s) = st.sessions.get_mut(&session) {
                 s.subscribers.retain(|(id, _)| *id != conn_id);
-                s.subscribers.push((conn_id, stx));
+                s.subscribers.push((conn_id, stx.clone()));
+            }
+            drop(st);
+            for evt in reply.post {
+                if stx.send(Out::Evt(evt)).is_err() {
+                    break;
+                }
             }
         }
     }
@@ -1140,6 +1331,9 @@ fn handle_conn(shared: Shared, stream: UnixStream) {
 pub struct Reply {
     pub resp: Resp,
     pub attach: Option<(String, mpsc::Sender<Out>)>,
+    /// Extra events pushed to the attaching connection right after its
+    /// subscribe (initial frames for every other pane of the session).
+    pub post: Vec<Evt>,
 }
 
 impl Reply {
@@ -1147,12 +1341,14 @@ impl Reply {
         Reply {
             resp: Resp::ok(id, data),
             attach: None,
+            post: Vec::new(),
         }
     }
     fn err(id: u64, msg: impl Into<String>) -> Self {
         Reply {
             resp: Resp::err(id, msg),
             attach: None,
+            post: Vec::new(),
         }
     }
 }
@@ -1290,7 +1486,7 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
                         );
                         send_evt(&mut s, &evt);
                     }
-                    persist_all(&st);
+                    persist_all(&mut st, false);
                     Reply::ok(req.id, json!({}))
                 }
                 None => no_such_session(req.id, &p.session),
@@ -1321,6 +1517,21 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
                 None => return no_such_pane(req.id, target),
             };
             let world = world_of(s);
+            // Initial frames for every other pane: without them an attaching
+            // client shows "(no frame yet)" for panes whose last output
+            // happened before the attach.
+            let mut post_frames: Vec<Evt> = Vec::new();
+            for &pid in s.panes.keys() {
+                if pid == target {
+                    continue;
+                }
+                if let Some(f) = s.current_frame(pid) {
+                    post_frames.push(Evt::new(
+                        "frame",
+                        serde_json::to_value(f).unwrap_or(Value::Null),
+                    ));
+                }
+            }
             let data = serde_json::to_value(AttachResult {
                 frame,
                 world: Some(world),
@@ -1330,6 +1541,7 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
             Reply {
                 resp: Resp::ok(req.id, data),
                 attach: Some((session, tx.clone())),
+                post: post_frames,
             }
         }
 
@@ -1361,14 +1573,39 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
                 Some(s) => s,
                 None => return no_such_session(req.id, &p.session),
             };
-            let pane = match s.panes.get_mut(&p.pane) {
-                Some(pn) => pn,
+            let (addr_alive, addr_master) = match s.panes.get(&p.pane) {
+                Some(pn) => (pn.alive, pn.master),
                 None => return no_such_pane(req.id, p.pane),
             };
-            if !pane.alive || pane.master < 0 {
+            if !addr_alive || addr_master < 0 {
                 return Reply::err(req.id, format!("pane not alive: {}", p.pane));
             }
-            match write_all_fd(pane.master, &p.data) {
+            // Broadcast (synchronize-panes): input addressed to a pane in the
+            // broadcast set goes to every live pane in it.
+            let fanout = s.broadcast.contains(&p.pane);
+            let targets: Vec<u32> = if fanout {
+                s.broadcast.clone()
+            } else {
+                vec![p.pane]
+            };
+            let mut result: std::io::Result<()> = Ok(());
+            for tid in targets {
+                if let Some(pane) = s.panes.get_mut(&tid) {
+                    if pane.alive && pane.master >= 0 {
+                        if let Err(e) = write_all_fd(pane.master, &p.data) {
+                            if tid == p.pane {
+                                result = Err(e);
+                            }
+                        }
+                    } else if tid == p.pane {
+                        result = Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "pane not alive",
+                        ));
+                    }
+                }
+            }
+            match result {
                 Ok(()) => Reply::ok(req.id, json!({})),
                 Err(e) => Reply::err(req.id, format!("write failed: {e}")),
             }
@@ -1528,6 +1765,117 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
             do_pane_new(shared, req.id, np)
         }
 
+        "broadcast.set" => {
+            let p: BroadcastSetParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            let mut st = lock_state(shared);
+            {
+                let s = match st.sessions.get_mut(&p.session) {
+                    Some(s) => s,
+                    None => return no_such_session(req.id, &p.session),
+                };
+                let mut seen: HashSet<u32> = HashSet::new();
+                let mut list: Vec<u32> = Vec::new();
+                for id in p.panes.iter().copied() {
+                    if !s.panes.contains_key(&id) {
+                        return no_such_pane(req.id, id);
+                    }
+                    if seen.insert(id) {
+                        list.push(id);
+                    }
+                }
+                s.broadcast = list;
+            }
+            layout_reply(&mut st, req.id, &p.session)
+        }
+
+        "search" => {
+            let p: SearchParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            if p.query.is_empty() {
+                return Reply::err(req.id, "query is empty");
+            }
+            let limit = p.limit.unwrap_or(200).clamp(1, 1000) as usize;
+            let needle = p.query.to_lowercase();
+            let st = lock_state(shared);
+            let s = match st.sessions.get(&p.session) {
+                Some(s) => s,
+                None => return no_such_session(req.id, &p.session),
+            };
+            let pane_ids: Vec<u32> = match p.pane {
+                Some(id) => {
+                    if !s.panes.contains_key(&id) {
+                        return no_such_pane(req.id, id);
+                    }
+                    vec![id]
+                }
+                None => s.panes.keys().copied().collect(),
+            };
+            let mut matches: Vec<SearchMatch> = Vec::new();
+            let mut total: u32 = 0;
+            for pid in pane_ids {
+                let pane = match s.panes.get(&pid) {
+                    Some(pn) => pn,
+                    None => continue,
+                };
+                let screen = &pane.screen;
+                let sb_len = screen.scrollback_len();
+                let mask = tadd_vt::attrs::WIDE_CONT;
+                let mut lines: Vec<String> = Vec::with_capacity(sb_len + screen.rows());
+                for line in screen.scrollback().iter() {
+                    let mut t = String::new();
+                    for cell in line.iter() {
+                        if cell.attrs & mask == 0 {
+                            t.push(cell.ch);
+                        }
+                    }
+                    let trimmed = t.trim_end().len();
+                    t.truncate(trimmed);
+                    lines.push(t);
+                }
+                for r in 0..screen.rows() {
+                    lines.push(screen.row_text(r));
+                }
+                for (i, line) in lines.iter().enumerate() {
+                    if line.to_lowercase().contains(&needle) {
+                        total = total.saturating_add(1);
+                        if matches.len() < limit {
+                            matches.push(SearchMatch {
+                                pane: pid,
+                                line: i as u32,
+                                text: line.clone(),
+                                scrollback: i < sb_len,
+                            });
+                        }
+                    }
+                }
+            }
+            Reply::ok(
+                req.id,
+                serde_json::to_value(SearchResult { matches, total }).unwrap_or(Value::Null),
+            )
+        }
+
+        "recipe.apply" => {
+            let p: RecipeApplyParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            do_recipe_apply(shared, req.id, p)
+        }
+
+        "pane.undelete" => {
+            let p: PaneUndeleteParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            do_pane_undelete(shared, req.id, p)
+        }
+
         "pane.set_geometry" => {
             let p: PaneGeometryParams = match parse_params(req) {
                 Ok(p) => p,
@@ -1587,15 +1935,46 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
                 Err(e) => return Reply::err(req.id, e),
             };
             let mut st = lock_state(shared);
+            let snap = {
+                let s = match st.sessions.get(&p.session) {
+                    Some(s) => s,
+                    None => return no_such_session(req.id, &p.session),
+                };
+                let pane = match s.panes.get(&p.pane) {
+                    Some(pn) => pn,
+                    None => return no_such_pane(req.id, p.pane),
+                };
+                let (lines, scrollback_lines) = screen_snapshot(&pane.screen);
+                ClosedPane {
+                    id: pane.id,
+                    x: pane.x,
+                    y: pane.y,
+                    cols: pane.cols,
+                    rows: pane.rows,
+                    shell: pane.shell.clone(),
+                    cwd: pane.cwd.clone(),
+                    argv: pane.argv.clone(),
+                    title: pane.title.clone(),
+                    lines,
+                    scrollback_lines,
+                }
+            };
             let removed = {
                 let s = match st.sessions.get_mut(&p.session) {
                     Some(s) => s,
                     None => return no_such_session(req.id, &p.session),
                 };
-                match s.panes.remove(&p.pane) {
+                let removed = match s.panes.remove(&p.pane) {
                     Some(pn) => pn,
                     None => return no_such_pane(req.id, p.pane),
+                };
+                s.closed.push(snap);
+                if s.closed.len() > 8 {
+                    let drop = s.closed.len() - 8;
+                    s.closed.drain(0..drop);
                 }
+                s.broadcast.retain(|id| *id != p.pane);
+                removed
             };
             if removed.alive && removed.pid > 0 {
                 unsafe {
@@ -1808,6 +2187,265 @@ fn do_pane_new(shared: &Shared, req_id: u64, p: PaneNewParams) -> Reply {
             world,
         })
         .unwrap_or(Value::Null),
+    )
+}
+
+/// Queue input to a pane after a short delay (recipe commands: let the shell start).
+fn schedule_pty_input(shared: &Shared, name: String, pane_id: u32, pid: i32, data: Vec<u8>) {
+    let shared2 = shared.clone();
+    let _ = std::thread::Builder::new()
+        .name(format!("tadd-cmd-{name}-{pane_id}"))
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut st = lock_state(&shared2);
+            if let Some(s) = st.sessions.get_mut(&name) {
+                if let Some(p) = s.panes.get_mut(&pane_id) {
+                    if p.alive && p.pid == pid && p.master >= 0 {
+                        let _ = write_all_fd(p.master, &data);
+                    }
+                }
+            }
+        });
+}
+
+/// `recipe.apply`: rebuild the session's world from a recipe.
+fn do_recipe_apply(shared: &Shared, req_id: u64, p: RecipeApplyParams) -> Reply {
+    if p.recipe.panes.is_empty() {
+        return Reply::err(req_id, "recipe has no panes");
+    }
+    let name = p.session.unwrap_or_else(|| "main".to_string());
+    let (sock_path, default_shell) = {
+        let st = lock_state(shared);
+        (st.sock_path.clone(), st.shell.clone())
+    };
+    let mut st = lock_state(shared);
+    if !st.sessions.contains_key(&name) {
+        let mut s = Session::new(&name);
+        s.focus = None;
+        st.sessions.insert(name.clone(), s);
+    }
+    // Kill and drop all existing panes of the session.
+    let old_panes: Vec<(i32, bool)> = {
+        let s = match st.sessions.get_mut(&name) {
+            Some(s) => s,
+            None => return no_such_session(req_id, &name),
+        };
+        let panes: BTreeMap<u32, Pane> = std::mem::take(&mut s.panes);
+        s.broadcast.clear();
+        s.next_pane_id = 0;
+        panes.into_iter().map(|(_, pn)| (pn.pid, pn.alive)).collect()
+    };
+    for (pid, alive) in old_panes {
+        if alive && pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGHUP);
+                libc::kill(pid, libc::SIGHUP);
+            }
+        }
+    }
+
+    let mut readers: Vec<(u32, i32, i32)> = Vec::new();
+    let mut cmds: Vec<(u32, i32, Vec<u8>)> = Vec::new();
+    let mut built: Vec<(i32, i32, u16, u16)> = Vec::new();
+    for (i, rp) in p.recipe.panes.iter().enumerate() {
+        let id = i as u32;
+        let cols = rp.cols.unwrap_or(80).max(1);
+        let rows = rp.rows.unwrap_or(24).max(1);
+        let (x, y) = match (rp.x, rp.y) {
+            (Some(x), Some(y)) => (x, y),
+            _ => {
+                let x = built
+                    .iter()
+                    .map(|(bx, _, bc, _)| bx + *bc as i32)
+                    .max()
+                    .map_or(0, |m| m + 1);
+                (x, 0)
+            }
+        };
+        let pane = match spawn_pane(
+            id,
+            x,
+            y,
+            cols,
+            rows,
+            rp.shell.clone(),
+            rp.cwd.clone(),
+            rp.argv.clone(),
+            Vec::new(),
+            &default_shell,
+            &sock_path,
+        ) {
+            Ok(pn) => pn,
+            Err(e) => {
+                // Roll back the panes spawned so far.
+                if let Some(s) = st.sessions.get_mut(&name) {
+                    for pn in s.panes.values() {
+                        if pn.alive && pn.pid > 0 {
+                            unsafe {
+                                libc::kill(-pn.pid, libc::SIGHUP);
+                                libc::kill(pn.pid, libc::SIGHUP);
+                            }
+                        }
+                    }
+                    s.panes.clear();
+                }
+                for (_, master, pid) in readers {
+                    unsafe {
+                        libc::kill(pid, libc::SIGHUP);
+                        libc::close(master);
+                    }
+                }
+                return Reply::err(req_id, e);
+            }
+        };
+        let (master, pid) = (pane.master, pane.pid);
+        readers.push((id, master, pid));
+        if let Some(cmd) = rp.command.as_ref() {
+            if !cmd.is_empty() {
+                let mut bytes = cmd.as_bytes().to_vec();
+                bytes.push(b'\r');
+                cmds.push((id, pid, bytes));
+            }
+        }
+        built.push((x, y, cols, rows));
+        if let Some(s) = st.sessions.get_mut(&name) {
+            s.panes.insert(id, pane);
+            s.next_pane_id = id + 1;
+        }
+    }
+    {
+        let s = match st.sessions.get_mut(&name) {
+            Some(s) => s,
+            None => return no_such_session(req_id, &name),
+        };
+        s.focus = Some(0);
+        s.broadcast.clear();
+        s.next_pane_id = p.recipe.panes.len() as u32;
+        if let Some(cam) = p.recipe.camera {
+            s.camera = cam;
+        }
+    }
+    broadcast_layout(&mut st, &name);
+    let world = match world_for(&st, &name) {
+        Some(w) => w,
+        None => return no_such_session(req_id, &name),
+    };
+    drop(st);
+    for (id, master, pid) in readers {
+        start_reader(shared, name.clone(), id, master, pid);
+    }
+    for (id, pid, bytes) in cmds {
+        schedule_pty_input(shared, name.clone(), id, pid, bytes);
+    }
+    Reply::ok(
+        req_id,
+        serde_json::to_value(world).unwrap_or(Value::Null),
+    )
+}
+
+/// `pane.undelete`: restore a closed pane with its old id/geometry/screen.
+fn do_pane_undelete(shared: &Shared, req_id: u64, p: PaneUndeleteParams) -> Reply {
+    let (sock_path, default_shell) = {
+        let st = lock_state(shared);
+        (st.sock_path.clone(), st.shell.clone())
+    };
+    let mut st = lock_state(shared);
+    let snap = {
+        let s = match st.sessions.get_mut(&p.session) {
+            Some(s) => s,
+            None => return no_such_session(req_id, &p.session),
+        };
+        let idx = match p.pane {
+            Some(id) => s.closed.iter().rposition(|c| c.id == id),
+            None => {
+                if s.closed.is_empty() {
+                    None
+                } else {
+                    Some(s.closed.len() - 1)
+                }
+            }
+        };
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                return Reply::err(
+                    req_id,
+                    match p.pane {
+                        Some(id) => format!("no closed pane: {id}"),
+                        None => "no closed panes".to_string(),
+                    },
+                )
+            }
+        };
+        if s.panes.contains_key(&s.closed[idx].id) {
+            return Reply::err(
+                req_id,
+                format!("pane id already in use: {}", s.closed[idx].id),
+            );
+        }
+        s.closed.remove(idx)
+    };
+    let id = snap.id;
+    let shell = if snap.shell.trim().is_empty() {
+        None
+    } else {
+        Some(snap.shell.clone())
+    };
+    let mut pane = match spawn_pane(
+        id,
+        snap.x,
+        snap.y,
+        snap.cols.max(1),
+        snap.rows.max(1),
+        shell,
+        snap.cwd.clone(),
+        snap.argv.clone(),
+        Vec::new(),
+        &default_shell,
+        &sock_path,
+    ) {
+        Ok(pn) => pn,
+        Err(e) => {
+            if let Some(s) = st.sessions.get_mut(&p.session) {
+                s.closed.push(snap);
+            }
+            return Reply::err(req_id, e);
+        }
+    };
+    pane.screen.restore_lines(&snap.lines, snap.scrollback_lines);
+    if !snap.title.is_empty() {
+        pane.title = snap.title.clone();
+    }
+    let (master, pid) = (pane.master, pane.pid);
+    {
+        let s = match st.sessions.get_mut(&p.session) {
+            Some(s) => s,
+            None => {
+                unsafe {
+                    libc::kill(-pid, libc::SIGHUP);
+                    libc::kill(pid, libc::SIGHUP);
+                    libc::close(master);
+                }
+                return no_such_session(req_id, &p.session);
+            }
+        };
+        s.panes.insert(id, pane);
+        s.next_pane_id = s.next_pane_id.max(id + 1);
+        s.focus = Some(id);
+    }
+    broadcast_layout(&mut st, &p.session);
+    if let Some(s) = st.sessions.get_mut(&p.session) {
+        s.flush_frame(id);
+    }
+    let world = match world_for(&st, &p.session) {
+        Some(w) => w,
+        None => return no_such_session(req_id, &p.session),
+    };
+    drop(st);
+    start_reader(shared, p.session.clone(), id, master, pid);
+    Reply::ok(
+        req_id,
+        serde_json::to_value(PaneNewResult { pane: id, world }).unwrap_or(Value::Null),
     )
 }
 

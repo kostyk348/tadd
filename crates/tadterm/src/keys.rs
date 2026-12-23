@@ -17,6 +17,18 @@ pub enum PrefixCmd {
     Zoom100,
     ZoomStep,
     Help,
+    /// S2: `[` — copy/scroll view of the focused pane.
+    ScrollView,
+    /// S2: `/` — search overlay over pane outputs.
+    Search,
+    /// S2: `s` — toggle broadcast for the focused pane's cluster.
+    Sync,
+    /// S2: `b` — bookmark the current camera (`bN`).
+    BookmarkAdd,
+    /// S2: `B` — jump to the next bookmark in cycle.
+    BookmarkNext,
+    /// S2: `u` — undelete the last closed pane.
+    Undelete,
     Cancel,
 }
 
@@ -46,6 +58,12 @@ pub fn prefix_command(logical: &Key) -> Option<PrefixCmd> {
                 // Multi-char text (IME/paste) is not a prefix command.
                 return None;
             }
+            // Case-sensitive commands first (`B` cycles bookmarks, `b` adds).
+            match c {
+                'B' => return Some(PrefixCmd::BookmarkNext),
+                'b' => return Some(PrefixCmd::BookmarkAdd),
+                _ => {}
+            }
             match c.to_ascii_lowercase() {
                 'n' | '|' => Some(PrefixCmd::SplitRight),
                 'd' | '-' => Some(PrefixCmd::SplitDown),
@@ -60,6 +78,10 @@ pub fn prefix_command(logical: &Key) -> Option<PrefixCmd> {
                 'm' => Some(PrefixCmd::FitAll),
                 '0' => Some(PrefixCmd::Zoom100),
                 ' ' => Some(PrefixCmd::ZoomStep),
+                '[' => Some(PrefixCmd::ScrollView),
+                '/' => Some(PrefixCmd::Search),
+                's' => Some(PrefixCmd::Sync),
+                'u' => Some(PrefixCmd::Undelete),
                 '?' => Some(PrefixCmd::Help),
                 _ => None,
             }
@@ -338,6 +360,12 @@ mod tests {
         assert_eq!(cmd(chr("0")), PrefixCmd::Zoom100);
         assert_eq!(cmd(chr(" ")), PrefixCmd::ZoomStep);
         assert_eq!(cmd(chr("?")), PrefixCmd::Help);
+        assert_eq!(cmd(chr("[")), PrefixCmd::ScrollView);
+        assert_eq!(cmd(chr("/")), PrefixCmd::Search);
+        assert_eq!(cmd(chr("s")), PrefixCmd::Sync);
+        assert_eq!(cmd(chr("b")), PrefixCmd::BookmarkAdd);
+        assert_eq!(cmd(chr("B")), PrefixCmd::BookmarkNext);
+        assert_eq!(cmd(chr("u")), PrefixCmd::Undelete);
         assert_eq!(cmd(named(NamedKey::Escape)), PrefixCmd::Cancel);
         assert_eq!(cmd(named(NamedKey::ArrowLeft)), PrefixCmd::Focus(Dir::Left));
         assert_eq!(cmd(named(NamedKey::ArrowDown)), PrefixCmd::Focus(Dir::Down));

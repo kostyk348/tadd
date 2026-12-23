@@ -1438,3 +1438,110 @@ fn parse_extended_color(groups: &[Vec<u32>], i: usize) -> (Option<Color>, usize)
     }
     (None, (i + 2).min(groups.len()))
 }
+
+// ---------------------------------------------------------------- cold restore
+
+impl Screen {
+    /// Cold restore (S2): replace screen + scrollback content with plain-text
+    /// lines. `lines` = scrollback lines followed by up to `rows()` screen
+    /// lines; `scrollback_lines` says how many leading lines belong to the
+    /// scrollback. Attributes are reset to defaults; no escape sequences are
+    /// parsed. The cursor is placed at the end of the last non-empty screen
+    /// line so a freshly spawned shell prompt appends after the restored text.
+    pub fn restore_lines(&mut self, lines: &[String], scrollback_lines: usize) {
+        self.reset();
+        self.scrollback.clear();
+        let sb = scrollback_lines.min(lines.len()).min(self.scrollback_cap);
+        for line in &lines[..sb] {
+            let cells = self.text_line_to_cells(line);
+            self.scrollback.push(cells);
+        }
+        self.grid = vec![Cell::blank(); self.cols * self.rows];
+        let screen_lines = &lines[sb..];
+        for (r, line) in screen_lines.iter().take(self.rows).enumerate() {
+            let cells = self.text_line_to_cells(line);
+            for c in 0..self.cols.min(cells.len()) {
+                self.grid[r * self.cols + c] = cells[c];
+            }
+        }
+        let mut last_row = 0usize;
+        let mut last_len = 0usize;
+        for r in 0..self.rows {
+            let mut len = 0usize;
+            for c in 0..self.cols {
+                let cell = &self.grid[r * self.cols + c];
+                if cell.ch != ' ' && cell.attrs & WIDE_CONT == 0 {
+                    len = c + 1;
+                }
+            }
+            if len > 0 {
+                last_row = r;
+                last_len = len;
+            }
+        }
+        self.cursor_row = last_row;
+        self.cursor_col = last_len.min(self.cols.saturating_sub(1));
+        self.wrap_pending = false;
+        self.utf8_pending.clear();
+    }
+
+    /// One text line -> cells (handles double-width chars; truncates to cols).
+    fn text_line_to_cells(&self, line: &str) -> Vec<Cell> {
+        let mut cells: Vec<Cell> = Vec::with_capacity(self.cols);
+        let mut col = 0usize;
+        for ch in line.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1).max(1);
+            if col + w > self.cols {
+                break;
+            }
+            if w == 2 {
+                let mut c = Cell::blank();
+                c.ch = ch;
+                c.attrs |= WIDE;
+                cells.push(c);
+                let mut cont = Cell::blank();
+                cont.attrs |= WIDE_CONT;
+                cells.push(cont);
+            } else {
+                let mut c = Cell::blank();
+                c.ch = ch;
+                cells.push(c);
+            }
+            col += w;
+        }
+        cells
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_lines_seeds_scrollback_and_screen() {
+        let mut s = Screen::new(20, 3);
+        let lines: Vec<String> = vec![
+            "old-1".into(),
+            "old-2".into(),
+            "line-A".into(),
+            "line-B".into(),
+            "last".into(),
+        ];
+        s.restore_lines(&lines, 2);
+        assert_eq!(s.scrollback_len(), 2);
+        assert_eq!(s.text(), "line-A\nline-B\nlast");
+        assert_eq!(s.cursor(), (2, 4));
+        assert_eq!(s.text_with_scrollback(), "old-1\nold-2\nline-A\nline-B\nlast");
+    }
+
+    #[test]
+    fn restore_lines_truncates_wide_and_long() {
+        let mut s = Screen::new(5, 2);
+        s.restore_lines(&["abcdefg".into(), "中文字".into()], 0);
+        assert_eq!(s.row_text(0), "abcde");
+        // 中 (2 cols) 文 (2 cols) 字 (2 cols, truncated: only 中 文 fit in 5 cols)
+        assert_eq!(s.row_text(1), "中文");
+        // last non-empty screen row is 1; last changed cell is '文' at col 2 -> cursor col 3
+        assert_eq!(s.cursor(), (1, 3));
+    }
+}

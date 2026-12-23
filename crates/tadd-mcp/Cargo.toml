@@ -1,0 +1,18 @@
+[package]
+name = "tadd-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "tadd-mcp — MCP (stdio) server exposing the tadd daemon to AI agents"
+
+[[bin]]
+name = "tadd-mcp"
+path = "src/main.rs"
+
+[lib]
+name = "tadd_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json.workspace = true
+libc.workspace = true

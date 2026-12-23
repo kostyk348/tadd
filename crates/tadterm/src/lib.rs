@@ -14,6 +14,7 @@
 pub mod app;
 pub mod canvas;
 pub mod client;
+pub mod copyview;
 pub mod demo;
 pub mod font;
 pub mod keys;

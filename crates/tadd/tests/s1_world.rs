@@ -303,6 +303,7 @@ fn s1_world_layout_geometry_focus_close() {
     assert_eq!(w.panes.len(), 1);
     assert_eq!((w.panes[0].cols, w.panes[0].rows), (80, 24));
     assert_eq!(w.focus, Some(0));
+    assert!(w.broadcast.is_empty(), "fresh world has no broadcast set");
     let rb = b.call("attach", json!({"session": "t1"}), Duration::from_secs(3));
     assert_eq!(rb["ok"], Value::Bool(true), "attach B: {rb}");
 

@@ -260,6 +260,10 @@ fn print_world_text(w: &World) {
     for b in &w.bookmarks {
         println!("bookmark\t{}\tx={}\ty={}\tzoom={}", b.name, b.x, b.y, b.zoom);
     }
+    if !w.broadcast.is_empty() {
+        let ids: Vec<String> = w.broadcast.iter().map(|id| id.to_string()).collect();
+        println!("broadcast\t{}", ids.join(","));
+    }
 }
 
 fn print_world_json_or_text(data: &Value, json_out: bool) {
@@ -293,6 +297,10 @@ fn main() {
              \x20 pane-close --pane N | focus --pane N\n\
              \x20 camera --x X --y Y --zoom Z\n\
              \x20 bookmark add <name> [--x X --y Y --zoom Z] | bookmark remove <name>\n\
+             \x20 broadcast set --panes 1,3 | broadcast clear\n\
+             \x20 search QUERY [--pane N] [--limit N]\n\
+             \x20 up FILE.toml [--session N]\n\
+             \x20 undelete [--pane N]\n\
              \x20 stats [--timeout MS]"
         );
         std::process::exit(if args.is_empty() { 1 } else { 0 });
@@ -1095,6 +1103,196 @@ fn main() {
                     print_world_json_or_text(&data, cli.json);
                 }
                 other => die(format!("unknown bookmark subcommand: {other}")),
+            }
+        }
+        // ------------------------------------------------ S2 commands
+
+        "broadcast" => {
+            if args.len() < 2 {
+                die("broadcast requires 'set --panes LIST' or 'clear'");
+            }
+            let sub = args[1].as_str();
+            if sub != "set" && sub != "clear" {
+                die(format!("unknown broadcast subcommand: {sub}"));
+            }
+            let mut panes: Vec<u32> = Vec::new();
+            let mut saw_panes = false;
+            let mut i = 2;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--panes" => {
+                        let v = take_val(&args, &mut i, "--panes");
+                        panes.clear();
+                        for part in v.split(',') {
+                            let part = part.trim();
+                            if part.is_empty() {
+                                continue;
+                            }
+                            panes.push(parse_num(part, "--panes"));
+                        }
+                        saw_panes = true;
+                    }
+                    other => die(format!("unknown flag for broadcast: {other}")),
+                }
+                i += 1;
+            }
+            if sub == "clear" {
+                panes.clear();
+            } else if !saw_panes {
+                die("broadcast set requires --panes LIST");
+            }
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = BroadcastSetParams {
+                session: cli.session.clone(),
+                panes,
+            };
+            let data = rpc(&sock, "broadcast.set", serde_json::to_value(params).unwrap());
+            print_world_json_or_text(&data, cli.json);
+        }
+        "search" => {
+            let mut query: Option<String> = None;
+            let mut pane: Option<u32> = None;
+            let mut limit: Option<u32> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--pane" => {
+                        let v = take_val(&args, &mut i, "--pane");
+                        pane = Some(parse_num(&v, "--pane"));
+                    }
+                    "--limit" => {
+                        let v = take_val(&args, &mut i, "--limit");
+                        limit = Some(parse_num(&v, "--limit"));
+                    }
+                    other if other.starts_with("--") => {
+                        die(format!("unknown flag for search: {other}"))
+                    }
+                    other => {
+                        if query.is_none() {
+                            query = Some(other.to_string());
+                        } else {
+                            die(format!("unexpected argument for search: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let query = query.unwrap_or_else(|| die("search requires QUERY"));
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = SearchParams {
+                session: cli.session.clone(),
+                pane,
+                query,
+                limit,
+            };
+            let data = rpc(&sock, "search", serde_json::to_value(params).unwrap());
+            if cli.json {
+                println!("{data}");
+            } else {
+                let res: SearchResult = serde_json::from_value(data)
+                    .unwrap_or_else(|e| die(format!("bad search result: {e}")));
+                for m in &res.matches {
+                    println!(
+                        "pane {} line {} {} {}",
+                        m.pane,
+                        m.line,
+                        if m.scrollback { "scrollback" } else { "screen" },
+                        m.text
+                    );
+                }
+                println!("matches: {} (total {})", res.matches.len(), res.total);
+            }
+        }
+        "up" => {
+            let mut file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    other if other.starts_with("--") => {
+                        die(format!("unknown flag for up: {other}"))
+                    }
+                    other => {
+                        if file.is_none() {
+                            file = Some(other.to_string());
+                        } else {
+                            die(format!("unexpected argument for up: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let file = file.unwrap_or_else(|| die("up requires FILE.toml"));
+            let raw = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| die(format!("cannot read {file}: {e}")));
+            let recipe: Recipe = toml::from_str(&raw)
+                .unwrap_or_else(|e| die(format!("bad recipe {file}: {e}")));
+            if recipe.panes.is_empty() {
+                die(format!("recipe {file} has no [[panes]]"));
+            }
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = RecipeApplyParams {
+                session: Some(cli.session.clone()),
+                recipe,
+            };
+            let data = rpc(
+                &sock,
+                "recipe.apply",
+                serde_json::to_value(params).unwrap(),
+            );
+            print_world_json_or_text(&data, cli.json);
+        }
+        "undelete" => {
+            let mut pane: Option<u32> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--pane" => {
+                        let v = take_val(&args, &mut i, "--pane");
+                        pane = Some(parse_num(&v, "--pane"));
+                    }
+                    other => die(format!("unknown flag for undelete: {other}")),
+                }
+                i += 1;
+            }
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = PaneUndeleteParams {
+                session: cli.session.clone(),
+                pane,
+            };
+            let data = rpc(
+                &sock,
+                "pane.undelete",
+                serde_json::to_value(params).unwrap(),
+            );
+            if cli.json {
+                println!("{data}");
+            } else {
+                let res: PaneNewResult = serde_json::from_value(data)
+                    .unwrap_or_else(|e| die(format!("bad undelete result: {e}")));
+                let p = res.world.panes.iter().find(|p| p.id == res.pane);
+                match p {
+                    Some(pi) => println!(
+                        "pane {} {} {} {} {}",
+                        res.pane, pi.x, pi.y, pi.cols, pi.rows
+                    ),
+                    None => println!("pane {}", res.pane),
+                }
             }
         }
         "stats" => {

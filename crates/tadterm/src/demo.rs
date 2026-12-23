@@ -501,6 +501,7 @@ pub fn demo_world() -> tadd_proto::World {
         camera: Camera::default(),
         focus: Some(1),
         bookmarks: vec![Bookmark { name: "home".into(), x: 0.0, y: 0.0, zoom: 1.0 }],
+        broadcast: vec![],
     }
 }
 
