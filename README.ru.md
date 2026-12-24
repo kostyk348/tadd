@@ -8,7 +8,7 @@
 
 [![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-189%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
 [![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.3.0-orange)](CHANGELOG.md)
-[![License: MITPA-1.1](https://img.shields.io/badge/license-MITPA--1.1-red.svg)](LICENSE)
+[![License: MITPA-1.2](https://img.shields.io/badge/license-MITPA--1.2-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Linux%20%C2%B7%20X11-lightgrey)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA)
 [![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2013%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-ffb000)](#-mcp-%D0%B4%D0%BB%D1%8F-ai-%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2)
@@ -221,4 +221,4 @@ bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыж�
 
 ## Лицензия
 
-MITPA-1.1 — см. [LICENSE](LICENSE).
+MITPA-1.2 — см. [LICENSE](LICENSE).
