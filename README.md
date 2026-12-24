@@ -8,7 +8,7 @@
 
 [![tests](https://img.shields.io/badge/tests-189%20passing-brightgreen)](#verified-by-running-it)
 [![version](https://img.shields.io/badge/version-0.3.0-orange)](CHANGELOG.md)
-[![License: MITPA-1.2](https://img.shields.io/badge/license-MITPA--1.2-red.svg)](LICENSE)
+[![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
 [![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2013%20tools-ffb000)](#-mcp-for-ai-agents)
@@ -222,4 +222,4 @@ phosphor skin.
 
 ## License
 
-MITPA-1.2 — see [LICENSE](LICENSE).
+MITPA-1.3 — see [LICENSE](LICENSE).
