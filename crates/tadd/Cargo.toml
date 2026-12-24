@@ -2,7 +2,7 @@
 name = "tadd"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "tadd — terminal daemon: PTY sessions, VT screen, JSON-RPC over Unix socket"
 
 [[bin]]

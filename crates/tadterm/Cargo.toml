@@ -2,7 +2,7 @@
 name = "tadterm"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "tadterm — terminal client/viewport for the tadd daemon (CPU renderer, X11/Wayland)"
 
 [[bin]]

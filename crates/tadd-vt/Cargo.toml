@@ -2,7 +2,7 @@
 name = "tadd-vt"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "VT parser and terminal screen for tadd"
 
 [dependencies]
