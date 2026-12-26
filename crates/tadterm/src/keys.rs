@@ -207,6 +207,271 @@ pub fn encode_key(
     }
 }
 
+/// Kitty keyboard protocol flags (subset we understand).
+pub const KITTY_DISAMBIGUATE: u16 = 1 << 0;
+pub const KITTY_REPORT_EVENTS: u16 = 1 << 1;
+pub const KITTY_ALTERNATE_KEYS: u16 = 1 << 2;
+pub const KITTY_ALL_KEYS: u16 = 1 << 3;
+
+/// Kitty functional key codes (beyond the legacy codepoint keys).
+fn kitty_named_code(named: &NamedKey) -> Option<u32> {
+    Some(match named {
+        NamedKey::Escape => 27,
+        NamedKey::Enter => 13,
+        NamedKey::Tab => 9,
+        NamedKey::Backspace => 127,
+        NamedKey::Space => 32,
+        NamedKey::Insert => 57348,
+        NamedKey::Delete => 57349,
+        NamedKey::ArrowLeft => 57350,
+        NamedKey::ArrowRight => 57351,
+        NamedKey::ArrowUp => 57352,
+        NamedKey::ArrowDown => 57353,
+        NamedKey::PageUp => 57354,
+        NamedKey::PageDown => 57355,
+        NamedKey::Home => 57356,
+        NamedKey::End => 57357,
+        NamedKey::F1 => 57364,
+        NamedKey::F2 => 57365,
+        NamedKey::F3 => 57366,
+        NamedKey::F4 => 57367,
+        NamedKey::F5 => 57368,
+        NamedKey::F6 => 57369,
+        NamedKey::F7 => 57370,
+        NamedKey::F8 => 57371,
+        NamedKey::F9 => 57372,
+        NamedKey::F10 => 57373,
+        NamedKey::F11 => 57374,
+        NamedKey::F12 => 57375,
+        _ => return None,
+    })
+}
+
+fn csi_u(code: u32, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    // Kitty: modifiers field omitted when 1; event type appended as `:ev`.
+    let mut s = format!("\x1b[{}", code);
+    if mods != 1 || ev.is_some() {
+        s.push(';');
+        s.push_str(&mods.to_string());
+        if let Some(e) = ev {
+            s.push(':');
+            s.push_str(&e.to_string());
+        }
+    }
+    s.push('u');
+    s.into_bytes()
+}
+
+fn legacy_arrow(final_ch: u8, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    let mut s = String::from("\x1b[");
+    if mods == 1 && ev.is_none() {
+        s.push(final_ch as char);
+    } else {
+        s.push_str("1;");
+        s.push_str(&mods.to_string());
+        if let Some(e) = ev {
+            s.push(':');
+            s.push_str(&e.to_string());
+        }
+        s.push(final_ch as char);
+    }
+    s.into_bytes()
+}
+
+fn legacy_tilde(code: u32, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    let mut s = format!("\x1b[{}", code);
+    if mods != 1 || ev.is_some() {
+        s.push(';');
+        s.push_str(&mods.to_string());
+        if let Some(e) = ev {
+            s.push(':');
+            s.push_str(&e.to_string());
+        }
+    }
+    s.push('~');
+    s.into_bytes()
+}
+
+fn legacy_fkey(which: u32, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    // F1..F4: SS3 when plain, CSI 1;mods P..S when modified.
+    // F5..F12: `CSI <code> ~`.
+    if which <= 4 {
+        let letter = b'P' + (which - 1) as u8;
+        if mods == 1 && ev.is_none() {
+            return vec![0x1b, b'O', letter];
+        }
+        return legacy_arrow(letter, mods, ev);
+    }
+    let code = match which {
+        5 => 15,
+        6 => 17,
+        7 => 18,
+        8 => 19,
+        9 => 20,
+        10 => 21,
+        11 => 23,
+        12 => 24,
+        _ => 24,
+    };
+    legacy_tilde(code, mods, ev)
+}
+
+/// Encode a key event honouring the kitty keyboard protocol.
+///
+/// `kitty_flags == 0` falls back to the legacy [`encode_key`] byte encoding.
+/// With flags set:
+/// * bit0 (`disambiguate`): Esc/Enter/Tab/Backspace and modified keys as
+///   `CSI code ; mods u` (`mods = 1 + shift + 2*alt + 4*ctrl`, omitted when 1);
+///   arrows/nav/F-keys keep legacy forms with modifiers;
+/// * bit1 (`report events`): press/repeat/release, event type encoded as
+///   `;mods:ev` (1 press, 2 repeat, 3 release);
+/// * bit3 (`all keys as escape codes`): every key as `CSI code ; mods u`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_key_ex(
+    logical: &Key,
+    text: Option<&str>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    app_cursor: bool,
+    kitty_flags: u16,
+    event_type: u8,
+) -> Option<Vec<u8>> {
+    if kitty_flags == 0 {
+        if event_type != 1 {
+            return None;
+        }
+        return encode_key(logical, text, ctrl, alt, app_cursor);
+    }
+    let dis = kitty_flags & KITTY_DISAMBIGUATE != 0;
+    let all = kitty_flags & KITTY_ALL_KEYS != 0;
+    let events = kitty_flags & KITTY_REPORT_EVENTS != 0;
+    if event_type != 1 && !events {
+        return None;
+    }
+    let mods = 1 + shift as u32 + 2 * alt as u32 + 4 * ctrl as u32;
+    let ev = if events {
+        match event_type {
+            2 => Some(2u32),
+            3 => Some(3u32),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    match logical {
+        Key::Named(named) => {
+            let code = kitty_named_code(named)?;
+            let arrows = matches!(
+                named,
+                NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+            );
+            let nav = matches!(
+                named,
+                NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown
+                    | NamedKey::Insert
+                    | NamedKey::Delete
+            );
+            let fkey = match named {
+                NamedKey::F1 => Some(1u32),
+                NamedKey::F2 => Some(2),
+                NamedKey::F3 => Some(3),
+                NamedKey::F4 => Some(4),
+                NamedKey::F5 => Some(5),
+                NamedKey::F6 => Some(6),
+                NamedKey::F7 => Some(7),
+                NamedKey::F8 => Some(8),
+                NamedKey::F9 => Some(9),
+                NamedKey::F10 => Some(10),
+                NamedKey::F11 => Some(11),
+                NamedKey::F12 => Some(12),
+                _ => None,
+            };
+            if let Some(which) = fkey {
+                if all {
+                    return Some(csi_u(code, mods, ev));
+                }
+                return Some(legacy_fkey(which, mods, ev));
+            }
+            if arrows || nav {
+                if all {
+                    return Some(csi_u(code, mods, ev));
+                }
+                if mods == 1 && ev.is_none() {
+                    return encode_key(logical, None, false, false, app_cursor);
+                }
+                return Some(match named {
+                    NamedKey::ArrowUp => legacy_arrow(b'A', mods, ev),
+                    NamedKey::ArrowDown => legacy_arrow(b'B', mods, ev),
+                    NamedKey::ArrowRight => legacy_arrow(b'C', mods, ev),
+                    NamedKey::ArrowLeft => legacy_arrow(b'D', mods, ev),
+                    NamedKey::Home => legacy_arrow(b'H', mods, ev),
+                    NamedKey::End => legacy_arrow(b'F', mods, ev),
+                    NamedKey::PageUp => legacy_tilde(5, mods, ev),
+                    NamedKey::PageDown => legacy_tilde(6, mods, ev),
+                    NamedKey::Insert => legacy_tilde(2, mods, ev),
+                    NamedKey::Delete => legacy_tilde(3, mods, ev),
+                    _ => unreachable!(),
+                });
+            }
+            // Esc / Enter / Tab / Backspace / Space.
+            let is_disambig_special = matches!(
+                named,
+                NamedKey::Escape | NamedKey::Enter | NamedKey::Tab | NamedKey::Backspace
+            );
+            let need_csi = all
+                || ev.is_some()
+                || event_type != 1
+                || (dis && (is_disambig_special || mods != 1));
+            if need_csi {
+                return Some(csi_u(code, mods, ev));
+            }
+            if named == &NamedKey::Space {
+                if let Some(t) = text {
+                    if !t.is_empty() {
+                        return Some(t.as_bytes().to_vec());
+                    }
+                }
+                return Some(b" ".to_vec());
+            }
+            encode_key(logical, None, false, false, app_cursor)
+        }
+        Key::Character(s) => {
+            // Multi-char text (IME/paste) is never a single key event.
+            if s.chars().count() != 1 || text.map(|t| t.chars().count() > 1).unwrap_or(false) {
+                if event_type != 1 {
+                    return None;
+                }
+                return encode_key(logical, text, ctrl, alt, app_cursor);
+            }
+            let code = s.chars().next()? as u32;
+            // Shift alone on a printable key still yields text: keep legacy UTF-8
+            // bytes (winit gives us the shifted codepoint, not the base-layout
+            // key kitty expects in `CSI code;2u`). Ctrl/Alt and explicit
+            // all-keys/report-events modes use CSI u.
+            let ctrl_or_alt = ctrl || alt;
+            let need_csi = all || ev.is_some() || event_type != 1 || (dis && ctrl_or_alt);
+            if need_csi {
+                return Some(csi_u(code, mods, ev));
+            }
+            encode_key(logical, text, false, false, app_cursor)
+        }
+        _ => {
+            if event_type != 1 {
+                return None;
+            }
+            encode_key(logical, text, ctrl, alt, app_cursor)
+        }
+    }
+}
+
 fn ctrl_byte(s: &str) -> Option<u8> {
     let mut it = s.chars();
     let ch = it.next()?;
@@ -375,6 +640,69 @@ mod tests {
         assert_eq!(cmd(named(NamedKey::ArrowDown)), PrefixCmd::Focus(Dir::Down));
         assert_eq!(prefix_command(&chr("q")), None);
         assert_eq!(prefix_command(&chr("ab")), None);
+    }
+
+    #[test]
+    fn kitty_disambiguate_encodes_specials_and_modified_keys() {
+        let f = KITTY_DISAMBIGUATE;
+        // With disambiguate, Esc/Enter/Tab/Backspace become CSI u (mods omitted when 1).
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, f, 1).unwrap(), b"\x1b[27u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Enter), None, false, false, false, false, f, 1).unwrap(), b"\x1b[13u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Tab), None, false, false, false, false, f, 1).unwrap(), b"\x1b[9u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Backspace), None, false, false, false, false, f, 1).unwrap(), b"\x1b[127u");
+        // Plain printable keys stay legacy bytes.
+        assert_eq!(encode_key_ex(&chr("a"), Some("a"), false, false, false, false, f, 1).unwrap(), b"a");
+        assert_eq!(encode_key_ex(&named(NamedKey::Space), Some(" "), false, false, false, false, f, 1).unwrap(), b" ");
+        // Modified keys: mods = 1 + shift + 2*alt + 4*ctrl.
+        assert_eq!(encode_key_ex(&chr("a"), Some("\u{1}"), true, false, false, false, f, 1).unwrap(), b"\x1b[97;5u");
+        assert_eq!(encode_key_ex(&chr("x"), Some("x"), false, true, false, false, f, 1).unwrap(), b"\x1b[120;3u");
+        // Shift-only printable keys stay legacy text (base key unknown to client).
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, f, 1).unwrap(), b"A");
+        assert_eq!(encode_key_ex(&chr("("), Some("("), false, false, true, false, f, 1).unwrap(), b"(");
+        assert_eq!(encode_key_ex(&chr("a"), None, true, true, false, false, f, 1).unwrap(), b"\x1b[97;7u");
+        // Ctrl+Space and modified Enter go through CSI u too.
+        assert_eq!(encode_key_ex(&named(NamedKey::Space), Some(" "), true, false, false, false, f, 1).unwrap(), b"\x1b[32;5u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Enter), None, false, true, false, false, f, 1).unwrap(), b"\x1b[13;3u");
+        // Arrows/nav keep legacy forms with modifiers; plain arrows keep app_cursor.
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, false, f, 1).unwrap(), b"\x1b[A");
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, true, f, 1).unwrap(), b"\x1bOA");
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, true, false, false, false, f, 1).unwrap(), b"\x1b[1;5A");
+        assert_eq!(encode_key_ex(&named(NamedKey::Delete), None, false, true, false, false, f, 1).unwrap(), b"\x1b[3;3~");
+        // F-keys: plain legacy.
+        assert_eq!(encode_key_ex(&named(NamedKey::F1), None, false, false, false, false, f, 1).unwrap(), b"\x1bOP");
+        assert_eq!(encode_key_ex(&named(NamedKey::F5), None, false, false, false, false, f, 1).unwrap(), b"\x1b[15~");
+        // flags == 0 is unchanged legacy behaviour.
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, 0, 1).unwrap(), vec![0x1b]);
+        assert_eq!(encode_key_ex(&chr("a"), Some("\u{1}"), true, false, false, false, 0, 1).unwrap(), vec![0x01]);
+    }
+
+    #[test]
+    fn kitty_all_keys_and_event_types() {
+        let all = KITTY_ALL_KEYS;
+        assert_eq!(encode_key_ex(&chr("a"), Some("a"), false, false, false, false, all, 1).unwrap(), b"\x1b[97u");
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, all, 1).unwrap(), b"\x1b[65;2u");
+        assert_eq!(encode_key_ex(&chr("a"), Some("\u{1}"), true, false, false, false, all, 1).unwrap(), b"\x1b[97;5u");
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, false, all, 1).unwrap(), b"\x1b[57352u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, all, 1).unwrap(), b"\x1b[27u");
+        assert_eq!(encode_key_ex(&named(NamedKey::F1), None, false, false, false, false, all, 1).unwrap(), b"\x1b[57364u");
+
+        // Report event types: press keeps plain, repeat has :2, release has :3.
+        let ev = KITTY_REPORT_EVENTS;
+        assert_eq!(encode_key_ex(&chr("a"), Some("a"), false, false, false, false, ev, 1).unwrap(), b"a");
+        assert_eq!(encode_key_ex(&chr("a"), Some("a"), false, false, false, false, ev, 2).unwrap(), b"\x1b[97;1:2u");
+        assert_eq!(encode_key_ex(&chr("a"), None, false, false, false, false, ev, 3).unwrap(), b"\x1b[97;1:3u");
+        // release events are suppressed when the flag is off.
+        assert_eq!(encode_key_ex(&chr("a"), None, false, false, false, false, KITTY_DISAMBIGUATE, 3), None);
+        // report + disambiguate: Escape press/repeat/release.
+        let evd = KITTY_REPORT_EVENTS | KITTY_DISAMBIGUATE;
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, evd, 1).unwrap(), b"\x1b[27u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, evd, 2).unwrap(), b"\x1b[27;1:2u");
+        assert_eq!(encode_key_ex(&named(NamedKey::Escape), None, false, false, false, false, evd, 3).unwrap(), b"\x1b[27;1:3u");
+        // Arrows report events via legacy CSI with `:ev`.
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, false, evd, 1).unwrap(), b"\x1b[A");
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, false, evd, 3).unwrap(), b"\x1b[1;1:3A");
+        // Ctrl+arrow with event type and modifiers.
+        assert_eq!(encode_key_ex(&named(NamedKey::ArrowDown), None, true, false, false, false, evd, 3).unwrap(), b"\x1b[1;5:3B");
     }
 
     #[test]

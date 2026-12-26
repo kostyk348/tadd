@@ -20,11 +20,11 @@ use crate::blocks::{
     ai_prompt, first_nonempty_line, provider_cmd, run_ai, AiKind, AiOverlay, AiState, BlockCard,
     BlocksOverlay, AI_TIMEOUT, BLOCKS_MAX_VISIBLE,
 };
-use crate::canvas::{render_canvas, CanvasCache, CanvasState, PanePreview};
+use crate::canvas::{render_canvas_into, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
 use crate::copyview::{cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, SearchOverlay};
 use crate::font::Font;
-use crate::keys::{encode_key, is_prefix_key, prefix_command, PrefixCmd};
+use crate::keys::{encode_key_ex, is_prefix_key, prefix_command, PrefixCmd, KITTY_REPORT_EVENTS};
 use crate::layout::{
     center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, hit_test, minimap_map,
     minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
@@ -34,6 +34,8 @@ use crate::render::Theme;
 /// Camera debounce before pushing `camera.set` to the daemon.
 const CAMERA_DEBOUNCE: Duration = Duration::from_millis(400);
 const DOUBLE_CLICK: Duration = Duration::from_millis(350);
+/// Cursor blink half-period for blinking DECSCUSR shapes (0/1/3/5).
+const BLINK_MS: u64 = 530;
 
 pub enum UserEvent {
     Client(ClientMsg),
@@ -73,6 +75,8 @@ enum DragKind {
     Move { pane: u32, ox: i32, oy: i32, cols: u16, rows: u16 },
     Resize { pane: u32, ox: i32, oy: i32, ocols: u16, orows: u16 },
     Pan,
+    /// S4: drag selection in the scroll/copy view.
+    Select,
 }
 
 #[derive(Clone, Copy)]
@@ -216,6 +220,10 @@ pub struct App {
     client: Option<ClientHandle>,
     win: Option<WindowState>,
     proxy: EventLoopProxy<UserEvent>,
+    /// Reused full-frame pixel buffer (avoids a per-frame allocation).
+    pixels: Vec<u32>,
+    /// Start instant for the cursor blink phase.
+    blink_start: Instant,
 }
 
 pub fn local_hhmm() -> String {
@@ -293,7 +301,16 @@ impl App {
             ai: None,
             next_ai_id: 1,
         };
-        App { model, cache, theme: start.theme, client: start.client, win: None, proxy }
+        App {
+            model,
+            cache,
+            theme: start.theme,
+            client: start.client,
+            win: None,
+            proxy,
+            pixels: Vec::new(),
+            blink_start: Instant::now(),
+        }
     }
 
     fn window_size(&self) -> (u32, u32) {
@@ -315,7 +332,9 @@ impl App {
         }
         let clock = local_hhmm();
         let t0 = Instant::now();
-        let (w, h, pixels) = {
+        let phase = (self.blink_start.elapsed().as_millis() as u64 / BLINK_MS) % 2 == 0;
+        self.cache.blink_on = phase;
+        let (w, h) = {
             let state = CanvasState {
                 world: &self.model.world,
                 frames: &self.model.frames,
@@ -334,7 +353,7 @@ impl App {
                 ai: self.model.ai.as_ref(),
                 status: self.model.status_text(),
             };
-            render_canvas(&mut self.cache, &state, fw, fh)
+            render_canvas_into(&mut self.cache, &state, fw, fh, &mut self.pixels)
         };
         self.model.frame_ms = t0.elapsed().as_secs_f32() * 1000.0;
         if w == 0 || h == 0 {
@@ -346,7 +365,7 @@ impl App {
         for y in 0..bh {
             let src = y * w as usize;
             let dst = y * fw as usize;
-            buffer[dst..dst + bw].copy_from_slice(&pixels[src..src + bw]);
+            buffer[dst..dst + bw].copy_from_slice(&self.pixels[src..src + bw]);
         }
         let _ = buffer.present();
     }
@@ -888,21 +907,68 @@ impl App {
     }
 
     /// Keys while the copy/scroll view is active (never reach the PTY).
-    fn scroll_key(&mut self, logical: &Key) -> bool {
-        let Some(cv) = self.model.scroll.as_mut() else { return false };
+    /// `Esc` clears an active selection first, then exits; `y` and
+    /// `Ctrl+Shift+C` copy the selection to the system clipboard.
+    fn scroll_key(&mut self, logical: &Key, ctrl: bool, shift: bool) -> bool {
         let mut exit = false;
-        match logical {
-            Key::Named(NamedKey::ArrowUp) => cv.scroll(-1),
-            Key::Named(NamedKey::ArrowDown) => cv.scroll(1),
-            Key::Named(NamedKey::PageUp) => cv.page(-1),
-            Key::Named(NamedKey::PageDown) => cv.page(1),
-            Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) => exit = true,
-            Key::Character(s) if s == "k" => cv.scroll(-1),
-            Key::Character(s) if s == "j" => cv.scroll(1),
-            Key::Character(s) if s == "g" => cv.to_top(),
-            Key::Character(s) if s == "G" => cv.to_bottom(),
-            Key::Character(s) if s == "q" => exit = true,
-            _ => {}
+        let mut copy_text: Option<String> = None;
+        let mut empty_copy = false;
+        {
+            let Some(cv) = self.model.scroll.as_mut() else { return false };
+            match logical {
+                Key::Named(NamedKey::ArrowUp) => cv.scroll(-1),
+                Key::Named(NamedKey::ArrowDown) => cv.scroll(1),
+                Key::Named(NamedKey::PageUp) => cv.page(-1),
+                Key::Named(NamedKey::PageDown) => cv.page(1),
+                Key::Named(NamedKey::Escape) => {
+                    if cv.selection.is_some() {
+                        cv.clear_selection();
+                    } else {
+                        exit = true;
+                    }
+                }
+                Key::Named(NamedKey::Enter) => exit = true,
+                Key::Character(s) if s == "k" => cv.scroll(-1),
+                Key::Character(s) if s == "j" => cv.scroll(1),
+                // winit may report Shift+g as Character("g") with shift set.
+                Key::Character(s) if s == "G" || (shift && s.eq_ignore_ascii_case("g")) => {
+                    cv.to_bottom()
+                }
+                Key::Character(s) if s == "g" && !shift => cv.to_top(),
+                Key::Character(s) if s == "q" => exit = true,
+                Key::Character(s) if s == "y" || (shift && s == "Y") => {
+                    let t = cv.selected_text();
+                    if t.is_empty() {
+                        empty_copy = true;
+                    } else {
+                        copy_text = Some(t);
+                    }
+                }
+                Key::Character(s)
+                    if ctrl && shift && (s == "c" || s == "C") =>
+                {
+                    let t = cv.selected_text();
+                    if t.is_empty() {
+                        empty_copy = true;
+                    } else {
+                        copy_text = Some(t);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if empty_copy {
+            self.model.set_status("copy: no selection (drag to select)");
+        }
+        if let Some(text) = copy_text {
+            match crate::clipboard::copy_to_clipboard(&text) {
+                Ok(tool) => self.model.set_status(format!(
+                    "copied {} chars via {}",
+                    text.chars().count(),
+                    tool
+                )),
+                Err(e) => self.model.set_status(e),
+            }
         }
         if exit {
             self.model.scroll = None;
@@ -977,14 +1043,56 @@ impl App {
     }
 
     fn on_key(&mut self, event_loop: &ActiveEventLoop, event: &winit::event::KeyEvent) {
+        let (ctrl, alt, shift) = match &self.win {
+            Some(st) => (st.mods.control_key(), st.mods.alt_key(), st.mods.shift_key()),
+            None => (false, false, false),
+        };
+        let focused_term = self
+            .model
+            .focused()
+            .and_then(|id| self.model.frames.get(&id))
+            .map(|f| (f.kitty_flags, f.app_cursor_keys));
         if event.state != ElementState::Pressed {
+            // Kitty report-event-types (bit1): forward key releases too.
+            let modal = self.model.help
+                || self.model.ai.is_some()
+                || self.model.card.is_some()
+                || self.model.blocks.is_some()
+                || self.model.scroll.is_some()
+                || self.model.search.is_some()
+                || self.model.prefix_pending;
+            if modal {
+                return;
+            }
+            if let (Some((flags, app_cursor)), Some(fid)) = (focused_term, self.model.focused()) {
+                if flags & KITTY_REPORT_EVENTS != 0 {
+                    if let Some(bytes) = encode_key_ex(
+                        &event.logical_key,
+                        None,
+                        ctrl,
+                        alt,
+                        shift,
+                        app_cursor,
+                        flags,
+                        3,
+                    ) {
+                        if let Some(c) = &self.client {
+                            let _ = c.input(fid, &bytes);
+                        }
+                    }
+                }
+            }
             return;
         }
         if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
-            let ctrl = self.win.as_ref().map(|st| st.mods.control_key()).unwrap_or(false);
             eprintln!(
-                "keydbg: key={:?} text={:?} ctrl={} prefix={}",
-                event.logical_key, event.text, ctrl, self.model.prefix_pending
+                "keydbg: key={:?} text={:?} ctrl={} shift={} kitty={:?} prefix={}",
+                event.logical_key,
+                event.text,
+                ctrl,
+                shift,
+                focused_term.map(|(f, _)| f),
+                self.model.prefix_pending
             );
         }
         let (w, h) = self.window_size();
@@ -1037,7 +1145,7 @@ impl App {
         }
         // S2 modal modes: scroll/copy view and search overlay consume keys.
         if self.model.scroll.is_some() {
-            self.scroll_key(&event.logical_key);
+            self.scroll_key(&event.logical_key, ctrl, shift);
             if let Some(st) = &self.win {
                 st.window.request_redraw();
             }
@@ -1063,11 +1171,6 @@ impl App {
             }
             return;
         }
-        let ctrl = self
-            .win
-            .as_ref()
-            .map(|st| st.mods.control_key())
-            .unwrap_or(false);
         if is_prefix_key(&event.logical_key, ctrl) {
             self.model.prefix_pending = true;
             if let Some(st) = &self.win {
@@ -1075,23 +1178,69 @@ impl App {
             }
             return;
         }
-        let alt = self.win.as_ref().map(|st| st.mods.alt_key()).unwrap_or(false);
         if let Some(fid) = self.model.focused() {
-            let app_cursor = self
-                .model
-                .frames
-                .get(&fid)
-                .map(|f| f.app_cursor_keys)
-                .unwrap_or(false);
-            if let Some(bytes) =
-                encode_key(&event.logical_key, event.text.as_deref(), ctrl, alt, app_cursor)
-            {
+            let (flags, app_cursor) = focused_term.unwrap_or((0, false));
+            let event_type = if event.repeat { 2 } else { 1 };
+            if let Some(bytes) = encode_key_ex(
+                &event.logical_key,
+                event.text.as_deref(),
+                ctrl,
+                alt,
+                shift,
+                app_cursor,
+                flags,
+                event_type,
+            ) {
                 if let Some(c) = &self.client {
                     let _ = c.input(fid, &bytes);
                 }
             }
         }
         let _ = event_loop;
+    }
+
+    /// Viewport cell `(row, col)` of the scroll view under screen pixel
+    /// `(x, y)`. With `clamp`, positions outside the pane body snap to the
+    /// nearest cell (used while dragging); otherwise returns `None`.
+    fn scroll_cell_at(
+        &self,
+        x: f64,
+        y: f64,
+        w: u32,
+        h: u32,
+        clamp: bool,
+    ) -> Option<(usize, usize)> {
+        let cv = self.model.scroll.as_ref()?;
+        let p = self.model.world.panes.iter().find(|p| p.id == cv.pane)?;
+        let view = self.model.view(w, h);
+        let body = view.pane_body_rect(p);
+        let cpx = view.cpx().max(1) as i32;
+        let cpy = view.cpy().max(1) as i32;
+        let ix = x as i32 - body.x;
+        let iy = y as i32 - body.y;
+        if !clamp && (ix < 0 || iy < 0 || ix >= body.w || iy >= body.h) {
+            return None;
+        }
+        let ix = ix.clamp(0, (body.w - 1).max(0));
+        let iy = iy.clamp(0, (body.h - 1).max(0));
+        let col = ((ix / cpx) as usize).min(cv.cols.saturating_sub(1) as usize);
+        let row = ((iy / cpy) as usize).min(cv.rows.saturating_sub(1) as usize);
+        Some((row, col))
+    }
+
+    fn scroll_press(&mut self, x: f64, y: f64, w: u32, h: u32) {
+        if let Some((row, col)) = self.scroll_cell_at(x, y, w, h, false) {
+            if let Some(cv) = self.model.scroll.as_mut() {
+                cv.begin_selection(row, col);
+            }
+            self.model.drag = Some(Drag {
+                kind: DragKind::Select,
+                start_px: (x, y),
+                start_cam: self.model.camera,
+            });
+        } else if let Some(cv) = self.model.scroll.as_mut() {
+            cv.clear_selection();
+        }
     }
 
     fn on_mouse_press(&mut self, w: u32, h: u32) {
@@ -1104,6 +1253,11 @@ impl App {
             return;
         }
         let (cx, cy) = self.model.cursor;
+        // S4: in the scroll/copy view a drag inside the pane body selects text.
+        if self.model.scroll.is_some() {
+            self.scroll_press(cx, cy, w, h);
+            return;
+        }
         let view = self.model.view(w, h);
         let panes = effective_panes(&self.model.world, self.model.preview);
         let hit = hit_test(&view, &panes, self.model.world.focus, cx as f32, cy as f32);
@@ -1226,6 +1380,11 @@ impl App {
                     }
                 }
             }
+            DragKind::Select => {
+                if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
+                    eprintln!("mousedbg: release select");
+                }
+            }
             DragKind::Pan => {
                 if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
                     eprintln!("mousedbg: release pan");
@@ -1258,7 +1417,12 @@ impl App {
         let dx = (x - start_x) / cpx;
         let dy = (y - start_y) / cpy;
         if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
-            let k = match drag.kind { DragKind::Move{..} => "move", DragKind::Resize{..} => "resize", DragKind::Pan => "pan" };
+            let k = match drag.kind {
+                DragKind::Move { .. } => "move",
+                DragKind::Resize { .. } => "resize",
+                DragKind::Pan => "pan",
+                DragKind::Select => "select",
+            };
             eprintln!("mousedbg: move x={:.1} y={:.1} start=({:.1},{:.1}) dx={:.2} dy={:.2} kind={}", x, y, start_x, start_y, dx, dy, k);
         }
         match &drag.kind {
@@ -1282,6 +1446,13 @@ impl App {
                 self.model.camera.y = drag.start_cam.y - dy as f32;
                 self.model.camera.zoom = drag.start_cam.zoom;
                 self.model.mark_camera_dirty();
+            }
+            DragKind::Select => {
+                if let Some((row, col)) = self.scroll_cell_at(x, y, w, h, true) {
+                    if let Some(cv) = self.model.scroll.as_mut() {
+                        cv.update_selection(row, col);
+                    }
+                }
             }
         }
         if let Some(st) = &self.win {
@@ -1474,9 +1645,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let mut deadline: Option<Instant> = None;
         if let Some(t) = self.model.camera_dirty_at {
-            let deadline = t + CAMERA_DEBOUNCE;
-            if now >= deadline {
+            let cam_deadline = t + CAMERA_DEBOUNCE;
+            if now >= cam_deadline {
                 self.model.camera_dirty_at = None;
                 if let Some(c) = &self.client {
                     let _ = c.camera_set(
@@ -1485,13 +1657,36 @@ impl ApplicationHandler<UserEvent> for App {
                         self.model.camera.zoom,
                     );
                 }
-                event_loop.set_control_flow(ControlFlow::Wait);
             } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                deadline = Some(cam_deadline);
             }
-            return;
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        // Blinking cursor shapes need periodic redraws.
+        let blink_needed = self
+            .model
+            .focused()
+            .and_then(|id| self.model.frames.get(&id))
+            .map(|f| f.cursor_visible && crate::render::cursor_shape_blinks(f.cursor_shape))
+            .unwrap_or(false);
+        if blink_needed {
+            let ms = self.blink_start.elapsed().as_millis() as u64;
+            let phase = (ms / BLINK_MS) % 2 == 0;
+            if phase != self.cache.blink_on {
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+            }
+            let next_tick =
+                self.blink_start + Duration::from_millis((ms / BLINK_MS + 1) * BLINK_MS);
+            deadline = Some(match deadline {
+                Some(d) => d.min(next_tick),
+                None => next_tick,
+            });
+        }
+        match deadline {
+            Some(d) => event_loop.set_control_flow(ControlFlow::WaitUntil(d)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }
 

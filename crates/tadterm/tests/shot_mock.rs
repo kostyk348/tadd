@@ -51,6 +51,8 @@ fn mock_frame(pane: u32, cols: usize, rows: usize, text: &str) -> Frame {
         alt: false,
         app_cursor_keys: false,
         bracketed_paste: false,
+        cursor_shape: 0,
+        kitty_flags: 0,
         seq: 42 + pane as u64,
         scrollback_len: 0,
         cells,

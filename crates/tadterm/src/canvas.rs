@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 use tadd_proto::{Frame, PaneInfo, Stats, World};
 use crate::blocks::{
@@ -16,7 +17,7 @@ use crate::font::{Font, FontSet};
 use crate::layout::{
     clusters_default, minimap_map, minimap_rect, HUD_H, MinimapMap, OVERVIEW_ZOOM, Rect, View,
 };
-use crate::render::{draw_mask, fill_rect, render_frame_hl, unpack, Theme};
+use crate::render::{draw_mask, fill_rect, unpack, RenderTarget, RowMark, Theme};
 
 // The imports above intentionally avoid private helpers; local color math:
 fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -33,13 +34,6 @@ fn shade(c: u32, k: f32) -> u32 {
     ((f(r) as u32) << 16) | ((f(g) as u32) << 8) | f(b) as u32
 }
 
-#[derive(Debug, Clone)]
-struct Image {
-    w: u32,
-    h: u32,
-    px: Vec<u32>,
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct BodyKey {
     pane: u32,
@@ -51,6 +45,8 @@ struct BodyKey {
     font_px: u32,
     cursor: bool,
     theme: u8,
+    /// Cursor blink phase matters only for blinking cursor shapes.
+    blink: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -64,11 +60,26 @@ struct ThumbKey {
     theme: u8,
 }
 
+struct BodyEntry {
+    key: BodyKey,
+    target: RenderTarget,
+}
+
+struct ThumbEntry {
+    key: ThumbKey,
+    target: RenderTarget,
+}
+
 /// Caches: font sizes, rendered text bodies and overview thumbnails.
 pub struct CanvasCache {
     pub fonts: FontSet,
-    bodies: HashMap<BodyKey, Image>,
-    thumbs: HashMap<ThumbKey, Image>,
+    bodies: HashMap<(u32, u8), BodyEntry>,
+    thumbs: HashMap<(u32, u8), ThumbEntry>,
+    /// Minimum interval between overview thumbnail regenerations per pane.
+    pub thumb_interval: Duration,
+    thumb_last: HashMap<(u32, u8), Instant>,
+    /// Cursor blink phase for blinking cursor shapes (toggled by the app).
+    pub blink_on: bool,
 }
 
 impl CanvasCache {
@@ -77,6 +88,9 @@ impl CanvasCache {
             fonts: FontSet::new(base),
             bodies: HashMap::new(),
             thumbs: HashMap::new(),
+            thumb_interval: Duration::from_millis(150),
+            thumb_last: HashMap::new(),
+            blink_on: true,
         }
     }
 
@@ -95,11 +109,12 @@ impl CanvasCache {
         font_px: u32,
         cursor: bool,
         theme: &Theme,
-    ) -> &Image {
-        self.body_image_hl(frame, cell_w, cell_h, font_px, cursor, theme, None)
+    ) -> &RenderTarget {
+        self.body_image_hl(frame, cell_w, cell_h, font_px, cursor, theme, None, &[])
     }
 
-    /// Body image with an optional highlighted row (bg blended to the accent).
+    /// Body image with an optional highlighted row and selection row marks.
+    #[allow(clippy::too_many_arguments)]
     fn body_image_hl(
         &mut self,
         frame: &Frame,
@@ -109,7 +124,12 @@ impl CanvasCache {
         cursor: bool,
         theme: &Theme,
         highlight: Option<(usize, u32)>,
-    ) -> &Image {
+        marks: &[RowMark],
+    ) -> &RenderTarget {
+        let blink = cursor
+            && frame.cursor_visible
+            && crate::render::cursor_shape_blinks(frame.cursor_shape)
+            && self.blink_on;
         let key = BodyKey {
             pane: frame.pane,
             seq: frame.seq,
@@ -120,18 +140,57 @@ impl CanvasCache {
             font_px,
             cursor,
             theme: if theme.mono { 1 } else { 0 },
+            blink,
         };
-        if !self.bodies.contains_key(&key) {
-            let font = self.fonts.at(font_px);
-            let (w, h, px) = render_frame_hl(frame, &font, cell_w, cell_h, theme, cursor, highlight);
-            // Drop old rendered bodies for this pane (old seq or zoom size).
-            self.bodies.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
-            self.bodies.insert(key.clone(), Image { w, h, px });
+        let k = (frame.pane, key.theme);
+        let font = self.fonts.at(font_px);
+        let blink_on = self.blink_on;
+        let need_draw = match self.bodies.get(&k) {
+            Some(e) => e.key != key,
+            None => true,
+        };
+        if need_draw {
+            match self.bodies.get_mut(&k) {
+                Some(e) => {
+                    // Same pane/theme/size: row damage tracking repaints only
+                    // rows whose cells or overlays changed.
+                    e.target.draw(
+                        frame,
+                        &font,
+                        cell_w,
+                        cell_h,
+                        theme,
+                        cursor,
+                        highlight,
+                        marks,
+                        blink_on,
+                    );
+                    e.key = key;
+                }
+                None => {
+                    let mut target = RenderTarget::new();
+                    target.draw(
+                        frame,
+                        &font,
+                        cell_w,
+                        cell_h,
+                        theme,
+                        cursor,
+                        highlight,
+                        marks,
+                        blink_on,
+                    );
+                    self.bodies.insert(k, BodyEntry { key, target });
+                }
+            }
         }
-        self.bodies.get(&key).unwrap()
+        &self.bodies.get(&k).unwrap().target
     }
 
-    fn thumb_image(&mut self, frame: &Frame, cell_w: u32, cell_h: u32, theme: &Theme) -> &Image {
+    /// Overview thumbnail, regenerated at most every `thumb_interval` per pane
+    /// and only when the frame changed (new seq / size).
+    fn thumb_image(&mut self, frame: &Frame, cell_w: u32, cell_h: u32, theme: &Theme) -> &RenderTarget {
+        let theme_id = if theme.mono { 1 } else { 0 };
         let key = ThumbKey {
             pane: frame.pane,
             seq: frame.seq,
@@ -139,16 +198,48 @@ impl CanvasCache {
             rows: frame.rows,
             thumb_w: cell_w,
             thumb_h: cell_h,
-            theme: if theme.mono { 1 } else { 0 },
+            theme: theme_id,
         };
-        if !self.thumbs.contains_key(&key) {
-            let font = self.fonts.at(8);
-            let (w, h, px) = render_frame_hl(frame, &font, cell_w, cell_h, theme, false, None);
-            // Drop old thumbnails for this pane (any old size/seq).
-            self.thumbs.retain(|k, _| !(k.pane == key.pane && k.theme == key.theme));
-            self.thumbs.insert(key.clone(), Image { w, h, px });
+        let k = (frame.pane, theme_id);
+        let (hit, same_size, last) = match self.thumbs.get(&k) {
+            Some(e) => (
+                e.key == key,
+                e.target.w == cell_w * frame.cols as u32 && e.target.h == cell_h * frame.rows as u32,
+                self.thumb_last.get(&k).copied(),
+            ),
+            None => (false, false, None),
+        };
+        if hit {
+            return &self.thumbs.get(&k).unwrap().target;
         }
-        self.thumbs.get(&key).unwrap()
+        let now = Instant::now();
+        let allow = if same_size {
+            match last {
+                Some(t) => now.duration_since(t) >= self.thumb_interval,
+                None => true,
+            }
+        } else {
+            true
+        };
+        if !allow && self.thumbs.contains_key(&k) {
+            // Within the throttle window: keep showing the previous thumbnail.
+            return &self.thumbs.get(&k).unwrap().target;
+        }
+        let font = self.fonts.at(8);
+        match self.thumbs.get_mut(&k) {
+            Some(e) => {
+                e.target
+                    .draw(frame, &font, cell_w, cell_h, theme, false, None, &[], true);
+                e.key = key;
+            }
+            None => {
+                let mut target = RenderTarget::new();
+                target.draw(frame, &font, cell_w, cell_h, theme, false, None, &[], true);
+                self.thumbs.insert(k, ThumbEntry { key, target });
+            }
+        }
+        self.thumb_last.insert(k, now);
+        &self.thumbs.get(&k).unwrap().target
     }
 }
 
@@ -272,7 +363,7 @@ fn blit_clipped(
     dst: &mut [u32],
     dw: u32,
     dh: u32,
-    src: &Image,
+    src: &RenderTarget,
     ox: i32,
     oy: i32,
     clip: Rect,
@@ -295,7 +386,7 @@ fn blit_clipped(
     }
 }
 
-fn blit_nearest(dst: &mut [u32], dw: u32, dh: u32, src: &Image, r: Rect) {
+fn blit_nearest(dst: &mut [u32], dw: u32, dh: u32, src: &RenderTarget, r: Rect) {
     if src.w == 0 || src.h == 0 || r.w <= 0 || r.h <= 0 {
         return;
     }
@@ -389,7 +480,7 @@ const HELP_LINES: &[&str] = &[
     "  x          close focused pane",
     "  h j k l    directional focus (or arrow keys)",
     "  Tab / o    focus next pane by id (cycle)",
-    "  [          scroll view / copy mode of focused pane (j/k PgUp/PgDn g G q)",
+    "  [          scroll view / copy mode (j/k PgUp/PgDn g G, drag select, y copy, Esc)",
     "  /          search pane outputs (Enter search, j/k select, Enter jump, Esc)",
     "  g          command blocks journal (j/k select, Enter card; r rerun, e explain, f fix)",
     "  s          sync/broadcast toggle for focused pane cluster (⇄ SYNC)",
@@ -419,8 +510,23 @@ pub fn render_canvas(
     w: u32,
     h: u32,
 ) -> (u32, u32, Vec<u32>) {
+    let mut out = Vec::new();
+    let (ww, hh) = render_canvas_into(cache, st, w, h, &mut out);
+    (ww, hh, out)
+}
+
+/// Like [`render_canvas`], but reuses `out`'s allocation across frames so the
+/// hot path does not allocate a full-frame pixel buffer per redraw.
+pub fn render_canvas_into(
+    cache: &mut CanvasCache,
+    st: &CanvasState,
+    w: u32,
+    h: u32,
+    out: &mut Vec<u32>,
+) -> (u32, u32) {
     if w == 0 || h == 0 {
-        return (0, 0, Vec::new());
+        out.clear();
+        return (0, 0);
     }
     let theme = st.theme;
     // Base metrics come from the cache font at the base size; callers construct
@@ -432,7 +538,9 @@ pub fn render_canvas(
 
     let canvas_bg = shade(theme.bg, 0.72);
     let grid_dot = mix(canvas_bg, theme.fg, 0.10);
-    let mut buf = vec![canvas_bg; (w * h) as usize];
+    let mut buf = std::mem::take(out);
+    buf.resize((w * h) as usize, canvas_bg);
+    buf.fill(canvas_bg);
 
     // ---- canvas background: dot grid ----
     let step = 16i32;
@@ -511,6 +619,7 @@ pub fn render_canvas(
             let cpy = view.cpy();
             let fpx = view.font_px();
             let hl_row = cv.visible_highlight();
+            let marks = cv.row_marks(amber);
             let body = cache.body_image_hl(
                 &frame,
                 cpx,
@@ -519,6 +628,7 @@ pub fn render_canvas(
                 false,
                 theme,
                 hl_row.map(|r| (r, amber)),
+                &marks,
             );
             blit_clipped(&mut buf, w, h, body, body_r.x, body_r.y, body_r);
         } else if let Some(frame) = st.frames.get(&p.id) {
@@ -797,12 +907,14 @@ pub fn render_canvas(
         draw_text(&mut buf, w, h, &pf, 10, ly, lw + 4, &shown, amber);
     }
 
-    // ---- transient status (bookmark name, hints) bottom-left ----
+    // ---- transient status (bookmark name, copy result, hints) bottom-left ----
     if let Some(st_text) = st.status {
-        if !st_text.is_empty() && st.scroll.is_none() {
+        if !st_text.is_empty() {
             let sf = cache.fonts.at(12);
             let lw = (st_text.chars().count() as i32 * sf.cell_w as i32).min(w as i32 - 16);
-            let ly = h as i32 - sf.cell_h as i32 - 8;
+            // In the scroll view the status banner sits above the bottom bar.
+            let shift = if st.scroll.is_some() { sf.cell_h as i32 + 10 } else { 0 };
+            let ly = h as i32 - shift - sf.cell_h as i32 - 8;
             fill(&mut buf, w, h, 6, ly - 2, lw + 8, sf.cell_h as i32 + 4, hud_bg);
             stroke(&mut buf, w, h, Rect::new(6, ly - 2, lw + 8, sf.cell_h as i32 + 4), 1, amber);
             draw_text(&mut buf, w, h, &sf, 10, ly, lw, st_text, amber);
@@ -1063,11 +1175,10 @@ pub fn render_canvas(
         }
     }
 
-    // Keep every pixel in 0x00RRGGBB.
-    for p in buf.iter_mut() {
-        *p &= 0x00ff_ffff;
-    }
-    (w, h, buf)
+    // Every color is packed from 8-bit channels, so pixels are already
+    // 0x00RRGGBB; no extra masking pass over the whole frame is needed.
+    *out = buf;
+    (w, h)
 }
 
 /// Render a PPM directly (handy for headless tests/bins).
@@ -1172,6 +1283,7 @@ mod tests {
         let theme = Theme::calm();
         let (world, mut frames, stats) = state_parts();
         let mut cache = CanvasCache::new(font);
+        cache.thumb_interval = Duration::ZERO; // disable throttling for the seq-rebuild test
         let cam = fit_all(&world.panes, 1200, 800, 10, 19);
         assert!(cam.zoom < OVERVIEW_ZOOM);
         let mk = |frames: &HashMap<u32, Frame>, cache: &mut CanvasCache| {
@@ -1671,6 +1783,106 @@ mod tests {
         let (_, _, nop_px) = mk(&mut cache, Some(&blocks), Some(&card), Some(&nop));
         assert_ne!(plain, nop_px);
         assert_ne!(nop_px, aerr_px);
+    }
+
+    #[test]
+    fn overview_thumbs_are_throttled_to_interval_and_content_changes() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, mut frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        assert_eq!(cache.thumb_interval, Duration::from_millis(150));
+        let cam = fit_all(&world.panes, 1200, 800, 10, 19);
+        let mk = |frames: &HashMap<u32, Frame>, cache: &mut CanvasCache| {
+            let st = CanvasState {
+                world: &world,
+                frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 0.9,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search: None,
+                blocks: None,
+                card: None,
+                ai: None,
+                status: None,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let a = mk(&frames, &mut cache);
+        assert_eq!(cache.thumbs_len(), 4);
+        // Content changes immediately after the first render (within 150ms):
+        // the thumbnail must NOT be regenerated yet, so the image stays identical.
+        let mut f = frames.get(&1).unwrap().clone();
+        f.seq += 5;
+        let cols = f.cols as usize;
+        f.cells[6 * cols + 20].ch = " ".into();
+        f.cells[6 * cols + 20].bg = encode_color(Color::Indexed(4));
+        frames.insert(1, f);
+        let b = mk(&frames, &mut cache);
+        assert_eq!(a, b, "thumbnail regeneration is throttled within 150ms");
+        // After the interval elapses, the changed content is rendered.
+        cache.thumb_interval = Duration::ZERO;
+        let c = mk(&frames, &mut cache);
+        assert!(a != c, "thumbnail rebuilds once the throttle window passed");
+        assert_eq!(cache.thumbs_len(), 4);
+        // Unchanged seq: even with throttling disabled, no rebuild (same pixels).
+        let d = mk(&frames, &mut cache);
+        assert_eq!(c, d);
+    }
+
+    #[test]
+    fn scroll_view_selection_marks_render_highlighted_cells() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: 0.0, zoom: 1.0 };
+        let p0 = world.panes[0].clone();
+        let mk = |cache: &mut CanvasCache, scroll: Option<&CopyView>| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll,
+                search: None,
+                blocks: None,
+                card: None,
+                ai: None,
+                status: None,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let mut cv = CopyView::new(p0.id, p0.cols, p0.rows, copy_lines(80, p0.cols as usize, "SB-"));
+        cv.to_top();
+        let plain = mk(&mut cache, Some(&cv));
+        // Drag selection over rows 2..3, cols 0..3.
+        cv.begin_selection(2, 0);
+        cv.update_selection(3, 3);
+        assert_eq!(cv.selected_text(), "SB-2\nSB-3");
+        let selected = mk(&mut cache, Some(&cv));
+        assert_ne!(plain, selected, "selection highlight must change pixels");
+        // Scrolling away and back leaves the selection attached to the same lines.
+        cv.scroll(5);
+        let scrolled = mk(&mut cache, Some(&cv));
+        assert_ne!(selected, scrolled);
+        cv.scroll(-5);
+        assert_eq!(mk(&mut cache, Some(&cv)), selected);
+        // Clearing the selection restores the plain image.
+        cv.clear_selection();
+        assert_eq!(mk(&mut cache, Some(&cv)), plain);
     }
 
     #[test]

@@ -417,6 +417,8 @@ mod tests {
             alt: false,
             app_cursor_keys: false,
             bracketed_paste: false,
+            cursor_shape: 0,
+            kitty_flags: 0,
             seq: 7,
             scrollback_len: 0,
             cells: vec![

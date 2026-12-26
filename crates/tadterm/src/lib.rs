@@ -5,7 +5,8 @@
 //! * [`render`] — pane frame CPU renderer `Frame` -> `u32` pixels, themes
 //! * [`layout`] — camera transform, fit/center, hit test, snap, focus, clusters, minimap
 //! * [`canvas`] — pure canvas renderer (panes, overview, HUD, help, minimap)
-//! * [`keys`] — key encoding to PTY bytes + tmux-style prefix commands
+//! * [`keys`] — key encoding to PTY bytes (legacy + kitty protocol) + tmux-style prefix commands
+//! * [`clipboard`] — xclip/wl-copy clipboard copy
 //! * [`client`] — Unix-socket JSON-lines client (attach/input/panes/camera)
 //! * [`ppm`] — PPM P6 writer (headless screenshots)
 //! * [`demo`] — synthetic S1 demo world/frames
@@ -15,6 +16,7 @@ pub mod app;
 pub mod blocks;
 pub mod canvas;
 pub mod client;
+pub mod clipboard;
 pub mod copyview;
 pub mod demo;
 pub mod font;

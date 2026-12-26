@@ -7,6 +7,7 @@
 use tadd_proto::{Bookmark, CellDto, Frame, PaneInfo, SearchMatch, SearchResult};
 
 use crate::layout::clusters_default;
+use crate::render::RowMark;
 
 /// Max result rows visible in the search overlay.
 pub const SEARCH_MAX_VISIBLE: usize = 12;
@@ -49,6 +50,15 @@ pub fn jump_offset(line: usize, rows: usize, total: usize) -> usize {
     line.saturating_sub(rows / 2).min(total.saturating_sub(rows))
 }
 
+/// Text selection in absolute `(line, col)` coordinates of the captured
+/// snapshot (`scrollback ++ screen`), so scrolling never shifts the selected
+/// text and `anchor`/`head` are independent of the viewport offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
 /// Copy/scroll view over one pane's `lines`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CopyView {
@@ -58,13 +68,14 @@ pub struct CopyView {
     pub lines: Vec<Vec<CellDto>>,
     pub offset: usize,
     pub highlight: Option<usize>,
+    pub selection: Option<Selection>,
 }
 
 impl CopyView {
     /// Fresh copy view at the bottom (the live screen is the last `rows` lines).
     pub fn new(pane: u32, cols: u16, rows: u16, lines: Vec<Vec<CellDto>>) -> CopyView {
         let offset = lines.len().saturating_sub(rows as usize);
-        CopyView { pane, cols, rows, lines, offset, highlight: None }
+        CopyView { pane, cols, rows, lines, offset, highlight: None, selection: None }
     }
 
     /// Build from a snapshot scrollback + visible frame.
@@ -141,6 +152,134 @@ impl CopyView {
         }
     }
 
+    // ---- selection (absolute snapshot coordinates) ----
+
+    /// Convert a viewport cell `(row, col)` to absolute snapshot `(line, col)`.
+    pub fn view_to_abs(&self, row: usize, col: usize) -> (usize, usize) {
+        let max_line = self.lines.len().saturating_sub(1);
+        let line = (self.offset + row).min(max_line);
+        let c = col.min(self.cols.saturating_sub(1) as usize);
+        (line, c)
+    }
+
+    /// Start a drag selection at viewport cell `(row, col)`.
+    pub fn begin_selection(&mut self, row: usize, col: usize) {
+        let p = self.view_to_abs(row, col);
+        self.selection = Some(Selection { anchor: p, head: p });
+    }
+
+    /// Extend the active drag selection to viewport cell `(row, col)`.
+    pub fn update_selection(&mut self, row: usize, col: usize) {
+        let p = self.view_to_abs(row, col);
+        if let Some(sel) = self.selection.as_mut() {
+            sel.head = p;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Normalized selection bounds `(start, end)` inclusive in absolute coords.
+    pub fn selection_bounds(&self) -> Option<((usize, usize), (usize, usize))> {
+        let s = self.selection?;
+        if self.lines.is_empty() {
+            return None;
+        }
+        if s.anchor <= s.head {
+            Some((s.anchor, s.head))
+        } else {
+            Some((s.head, s.anchor))
+        }
+    }
+
+    /// Selected column span `(col0 inclusive, col1 exclusive)` on absolute line.
+    pub fn selection_cols_at(&self, line: usize) -> Option<(usize, usize)> {
+        let ((sl, sc), (el, ec)) = self.selection_bounds()?;
+        if line < sl || line > el || line >= self.lines.len() {
+            return None;
+        }
+        let cols = self.cols as usize;
+        let c0 = if line == sl { sc.min(cols) } else { 0 };
+        let c1 = if line == el { (ec + 1).min(cols) } else { cols };
+        if c0 >= c1 {
+            return None;
+        }
+        Some((c0, c1))
+    }
+
+    /// Highlight row marks for the visible window (selection color `color`).
+    pub fn row_marks(&self, color: u32) -> Vec<RowMark> {
+        let mut out = Vec::new();
+        if self.selection.is_none() {
+            return out;
+        }
+        for vr in 0..self.rows as usize {
+            let line = self.offset + vr;
+            if let Some((c0, c1)) = self.selection_cols_at(line) {
+                out.push(RowMark { row: vr, col0: c0, col1: c1, color });
+            }
+        }
+        out
+    }
+
+    /// Plain text of the selection, lines joined with `\n`, trailing blanks
+    /// trimmed per line. Empty when there is no selection.
+    pub fn selected_text(&self) -> String {
+        let Some(((sl, sc), (el, ec))) = self.selection_bounds() else {
+            return String::new();
+        };
+        let cols = self.cols as usize;
+        let last = el.min(self.lines.len().saturating_sub(1));
+        let mut out = String::new();
+        let mut first = true;
+        for line_idx in sl..=last {
+            let line = &self.lines[line_idx];
+            let c0 = if line_idx == sl { sc.min(cols) } else { 0 };
+            let c1 = if line_idx == el { (ec + 1).min(cols) } else { cols };
+            let mut row = String::new();
+            let mut c = c0;
+            while c < c1 && c < line.len() {
+                let cell = &line[c];
+                if cell.a & tadd_vt::attrs::WIDE_CONT == 0 {
+                    row.push_str(&cell.ch);
+                }
+                c += 1;
+            }
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            out.push_str(row.trim_end());
+        }
+        out
+    }
+
+    /// Cache-busting sequence for the synthetic frame (offset, highlight and
+    /// selection feed the canvas body cache key).
+    pub fn frame_seq(&self) -> u64 {
+        let hl = self.highlight.map(|h| h as u64 + 1).unwrap_or(0) & 0xfff_ffff;
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.offset as u64);
+        mix(hl);
+        match self.selection {
+            Some(sel) => {
+                mix(1);
+                mix(sel.anchor.0 as u64);
+                mix(sel.anchor.1 as u64);
+                mix(sel.head.0 as u64);
+                mix(sel.head.1 as u64);
+            }
+            None => mix(0),
+        }
+        let _ = hl;
+        0x8000_0000_0000_0000 | ((self.offset as u64 & 0xff_ffff) << 32) | (h & 0xffff_ffff)
+    }
+
     /// Synthetic frame of the visible window; cursor always hidden.
     pub fn to_frame(&self) -> Frame {
         let cols = self.cols as usize;
@@ -160,12 +299,9 @@ impl CopyView {
                 }
             }
         }
-        // Cache key discriminator: high bit marks the copy view, then the
-        // offset and highlight so scrolling/highlighting re-renders the body.
-        let hl = self.highlight.map(|h| h as u64 + 1).unwrap_or(0) & 0xfff_ffff;
-        let seq = 0x8000_0000_0000_0000
-            | ((self.offset as u64 & 0xffff_ffff) << 20)
-            | hl;
+        // Cache key discriminator: high bit marks the copy view; offset,
+        // highlight and selection feed the body cache key.
+        let seq = self.frame_seq();
         Frame {
             session: String::new(),
             pane: self.pane,
@@ -177,6 +313,8 @@ impl CopyView {
             alt: false,
             app_cursor_keys: false,
             bracketed_paste: false,
+            cursor_shape: 0,
+            kitty_flags: 0,
             seq,
             scrollback_len: 0,
             cells,
@@ -186,11 +324,16 @@ impl CopyView {
 
 /// Bottom hint line for the scroll/copy view.
 pub fn scroll_status_line(cv: &CopyView) -> String {
+    let sel = match cv.selection_bounds() {
+        Some(((sl, sc), (el, ec))) => format!(" · sel {}:{}-{}:{}", sl, sc, el, ec),
+        None => String::new(),
+    };
     format!(
-        "SCROLL #{} {}/{} · j/k ↑↓ scroll · PgUp/PgDn page · g/G top/bottom · q/Esc/Enter exit",
+        "SCROLL #{} {}/{} · j/k ↑↓ scroll · PgUp/PgDn · g/G · drag select · y/Ctrl+Shift+C copy · Esc clear/exit · q{}",
         cv.pane,
         cv.top_line(),
-        cv.total()
+        cv.total(),
+        sel
     )
 }
 
@@ -406,6 +549,8 @@ mod tests {
             alt: false,
             app_cursor_keys: false,
             bracketed_paste: false,
+            cursor_shape: 0,
+            kitty_flags: 0,
             seq: 1,
             scrollback_len: 10,
             cells,
@@ -563,9 +708,91 @@ mod tests {
         let s = scroll_status_line(&cv);
         assert!(s.contains("SCROLL #3"), "{s}");
         assert!(s.contains("41/50"), "{s}");
-        assert!(s.contains("q/Esc/Enter"), "{s}");
+        assert!(s.contains("drag select"), "{s}");
+        assert!(s.contains("y/Ctrl+Shift+C copy"), "{s}");
+        assert!(s.contains("Esc clear/exit"), "{s}");
         cv.to_top();
         assert!(scroll_status_line(&cv).contains("1/50"));
+        cv.begin_selection(0, 0);
+        cv.update_selection(0, 2);
+        assert!(scroll_status_line(&cv).contains("sel 0:0-0:2"), "{}", scroll_status_line(&cv));
+    }
+
+    // ---- S4: selection geometry + text extraction
+
+    #[test]
+    fn selection_drag_geometry_and_text() {
+        let mut cv = cv_with(100, 20);
+        assert_eq!(cv.offset, 80);
+        cv.begin_selection(2, 0); // abs line 82, col 0
+        assert_eq!(cv.selection.unwrap().anchor, (82, 0));
+        assert_eq!(cv.selected_text(), "L", "a fresh drag selects one cell");
+        cv.update_selection(3, 2); // abs line 83, col 2
+        assert_eq!(cv.selection.unwrap().head, (83, 2));
+        assert_eq!(cv.selection_bounds(), Some(((82, 0), (83, 2))));
+        assert_eq!(cv.selected_text(), "L82\nL83");
+        // Trailing blanks are trimmed, columns on the last line are inclusive.
+        cv.update_selection(3, 0);
+        assert_eq!(cv.selected_text(), "L82\nL");
+        // Reversed drag normalizes to the same range/text.
+        cv.begin_selection(3, 2);
+        cv.update_selection(2, 0);
+        let (a, b) = cv.selection_bounds().unwrap();
+        assert_eq!((a, b), ((82, 0), (83, 2)));
+        assert_eq!(cv.selected_text(), "L82\nL83");
+        // Single-cell selection.
+        cv.clear_selection();
+        assert_eq!(cv.selected_text(), "");
+        assert!(cv.row_marks(0x123456).is_empty());
+        cv.begin_selection(0, 1); // abs 80 col 1 -> '8'
+        assert_eq!(cv.selected_text(), "8");
+        assert_eq!(cv.selection_cols_at(80), Some((1, 2)));
+        assert_eq!(cv.selection_cols_at(81), None);
+        // Out-of-range columns clamp to the grid.
+        cv.update_selection(0, 999);
+        assert_eq!(cv.selection.unwrap().head.1, cv.cols as usize - 1);
+        assert_eq!(cv.selected_text(), "80");
+    }
+
+    #[test]
+    fn selection_marks_and_scroll_keep_selected_text() {
+        let mut cv = cv_with(100, 20);
+        assert_eq!(cv.offset, 80);
+        cv.begin_selection(2, 0); // abs 82
+        cv.update_selection(3, 4); // abs 83
+        let before_text = cv.selected_text();
+        let marks = cv.row_marks(0xabcdef);
+        assert_eq!(marks.len(), 2);
+        assert_eq!((marks[0].row, marks[0].col0, marks[0].col1, marks[0].color), (2, 0, 8, 0xabcdef));
+        assert_eq!((marks[1].row, marks[1].col0, marks[1].col1), (3, 0, 5));
+        let seq_sel = cv.frame_seq();
+        // Scrolling moves the viewport only: selected lines and text stay fixed.
+        cv.scroll(-30);
+        assert_eq!(cv.offset, 50);
+        assert_eq!(cv.selected_text(), before_text);
+        assert_eq!(cv.selection.unwrap().anchor, (82, 0));
+        let marks2 = cv.row_marks(0xabcdef);
+        // abs line 82 is now at view row 32, outside the 20-row viewport.
+        assert!(marks2.is_empty(), "selection scrolled out of view");
+        cv.scroll(20);
+        assert_eq!(cv.offset, 70);
+        let marks3 = cv.row_marks(0xabcdef);
+        assert_eq!(marks3.len(), 2);
+        assert_eq!((marks3[0].row, marks3[1].row), (12, 13));
+        // Moving the selection changes the cache key; scrolling changes it too.
+        let seq_after_scroll = cv.frame_seq();
+        assert_ne!(seq_sel, seq_after_scroll);
+        cv.update_selection(3, 1);
+        assert_ne!(seq_after_scroll, cv.frame_seq());
+        // Clearing restores no marks and the pre-selection seq difference.
+        cv.clear_selection();
+        assert!(cv.row_marks(0).is_empty());
+        assert_eq!(cv.selected_text(), "");
+        // Selection of blank lines yields empty text.
+        let mut blank = CopyView::new(0, 4, 2, vec![vec![blank_cell(); 4]; 2]);
+        blank.begin_selection(0, 0);
+        blank.update_selection(1, 3);
+        assert_eq!(blank.selected_text(), "\n");
     }
 
     // ---- search overlay
