@@ -45,7 +45,7 @@
 use serde::{Deserialize, Serialize};
 use tadd_vt::{Color, Screen};
 
-pub const PROTO_VERSION: u32 = 3;
+pub const PROTO_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------- envelopes
 
@@ -631,4 +631,76 @@ pub struct PaneUndeleteParams {
     /// Closed pane id; None = the most recently closed pane of the session.
     #[serde(default)]
     pub pane: Option<u32>,
+}
+
+// ---------------------------------------------------------------- S3: command blocks
+
+/// One command block of the shell-integration journal (OSC 133 A/B/C/D),
+/// plus the fallback input-derived command line when the shell doesn't emit markers.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct BlockInfo {
+    /// Session-unique id, e.g. "p0-b7" (pane 0, block 7).
+    pub id: String,
+    pub pane: u32,
+    /// Command line (from typed input before OSC 133;C, or "" while the prompt is open).
+    #[serde(default)]
+    pub cmd: String,
+    /// Working directory at prompt start (last OSC 7), when known.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Exit code from OSC 133;D;<code>, when the command finished through a shell with integration.
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    /// Unix milliseconds when the prompt was shown (block start).
+    pub started_ms: u64,
+    /// Unix milliseconds when OSC 133;D arrived (command finished).
+    #[serde(default)]
+    pub ended_ms: Option<u64>,
+    /// ended_ms - started_ms, when finished.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    /// true until OSC 133;D (or the shell exits).
+    #[serde(default)]
+    pub running: bool,
+    /// Number of lines captured as output for this block.
+    #[serde(default)]
+    pub output_lines: usize,
+}
+
+/// Full block with its captured output text.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct BlockDetail {
+    #[serde(flatten)]
+    pub info: BlockInfo,
+    #[serde(default)]
+    pub output: String,
+}
+
+/// `blocks.list`: recent blocks of a session, newest first.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BlocksParams {
+    /// Session; None = "main".
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Restrict to one pane; None = all panes.
+    #[serde(default)]
+    pub pane: Option<u32>,
+    /// Max blocks (default 50, clamped to 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BlocksResult {
+    pub blocks: Vec<BlockInfo>,
+    /// Total blocks held in the session journal (before limiting).
+    pub total: usize,
+}
+
+/// `block.get`: one block with its output text.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BlockGetParams {
+    #[serde(default)]
+    pub session: Option<String>,
+    pub id: String,
 }

@@ -37,6 +37,8 @@ TOOLS (all take an optional `session`, default \"main\"):
     tadd_search          Case-insensitive search over pane output
     tadd_broadcast       Set the broadcast (synchronize-panes) set
     tadd_undelete        Undo close: restore the last closed pane
+    tadd_blocks          List command blocks from the OSC 133 journal
+    tadd_block           Get one command block (with output) by id
 ";
 
 fn usage_error(msg: &str) -> ! {

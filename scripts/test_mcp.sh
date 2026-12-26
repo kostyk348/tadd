@@ -44,11 +44,11 @@ echo "[0] tadd-mcp --help"
 HELP_OUT="$("$MCP" --help)"
 for t in tadd_list_sessions tadd_world tadd_snapshot tadd_run tadd_send_keys \
          tadd_pane_new tadd_split tadd_focus tadd_pane_close tadd_pane_resize \
-         tadd_search tadd_broadcast tadd_undelete; do
+         tadd_search tadd_broadcast tadd_undelete tadd_blocks tadd_block; do
   grep -q "$t" <<<"$HELP_OUT" || fail "--help does not mention $t"
 done
 grep -q -- '--socket' <<<"$HELP_OUT" || fail "--help does not mention --socket"
-echo "help lists all 13 tools and --socket"
+echo "help lists all 15 tools and --socket"
 
 echo "[1] start daemon: tadd --shell /bin/sh --cols 80 --rows 24"
 "$TADD" --socket "$SOCK" --state "$TMP/world.json" \
@@ -98,6 +98,9 @@ messages = [
     call(7, "tadd_search", {"query": "HELLO-42"}),
     call(8, "tadd_split", {"dir": "right"}),
     call(9, "tadd_list_sessions", {}),
+    call(10, "tadd_run", {"command": "printf '\\033]133;A\\033\\\\'; printf '\\033]133;B;cmd=echo BLK-42\\033\\\\'; printf '\\033]133;C\\033\\\\'; echo BLK-42; printf '\\033]133;D;0\\033\\\\'", "idle_ms": 300}),
+    call(11, "tadd_blocks", {}),
+    call(12, "tadd_block", {"id": "p0-b0"}),
 ]
 with open(req, "w") as f:
     for m in messages:
@@ -117,13 +120,13 @@ import sys
 out_path, err_path = sys.argv[1], sys.argv[2]
 raw = [l for l in open(out_path).read().splitlines() if l.strip()]
 msgs = [json.loads(l) for l in raw]
-assert len(raw) == 9, f"expected 9 responses (notification must not be answered), got {len(raw)}"
+assert len(raw) == 12, f"expected 12 responses (notification must not be answered), got {len(raw)}"
 by_id = {}
 for m in msgs:
     assert m.get("jsonrpc") == "2.0", f"bad envelope: {m}"
     assert "id" in m, f"response without id: {m}"
     by_id[m["id"]] = m
-assert sorted(by_id) == list(range(1, 10)), f"unexpected ids: {sorted(by_id)}"
+assert sorted(by_id) == list(range(1, 13)), f"unexpected ids: {sorted(by_id)}"
 print(f"responses: {len(raw)}, ids: {sorted(by_id)}")
 
 stderr = open(err_path).read()
@@ -160,7 +163,7 @@ expected = sorted([
     "tadd_list_sessions", "tadd_world", "tadd_snapshot", "tadd_run",
     "tadd_send_keys", "tadd_pane_new", "tadd_split", "tadd_focus",
     "tadd_pane_close", "tadd_pane_resize", "tadd_search", "tadd_broadcast",
-    "tadd_undelete",
+    "tadd_undelete", "tadd_blocks", "tadd_block",
 ])
 assert names == expected, f"tools mismatch: {names}"
 for t in tools:
@@ -171,7 +174,7 @@ for t in tools:
     for k in s.get("required", []):
         assert k in s["properties"], f"{t['name']}: required {k} missing from properties"
     assert isinstance(t["description"], str) and t["description"], f"{t['name']}: description"
-print("tools/list: 13 tools, every inputSchema is an object schema with known required keys")
+print("tools/list: 15 tools, every inputSchema is an object schema with known required keys")
 
 # tadd_world
 w = text(3)
@@ -220,6 +223,27 @@ sessions = text(9)
 assert sessions.splitlines()[0].startswith("NAME"), f"sessions table: {sessions}"
 assert "main" in sessions and "80x24" in sessions, f"sessions table: {sessions}"
 print("tadd_list_sessions:\n  " + "\n  ".join(sessions.splitlines()))
+
+# tadd_run marker command (id 10): shell printed OSC 133 A/C/D around BLK-42
+blk_run = json.loads(text(10))
+assert blk_run["matched"] is True, f"marker run not matched: {blk_run}"
+
+# tadd_blocks
+blocks_txt = text(11).strip().splitlines()
+assert blocks_txt, "tadd_blocks returned nothing"
+assert blocks_txt[-1].startswith("blocks: "), f"totals line: {blocks_txt[-1]}"
+assert re.search(r"^blocks: \d+ \(total \d+\)$", blocks_txt[-1]), blocks_txt[-1]
+assert any(re.search(r"^p0-b\d+  pane 0  exit 0  \d+ms  echo BLK-42$", l) for l in blocks_txt[:-1]), blocks_txt
+print("tadd_blocks:\n  " + "\n  ".join(blocks_txt))
+
+# tadd_block
+card = text(12)
+assert "id: p0-b0" in card, f"block card: {card}"
+assert "cmd: echo BLK-42" in card, f"block card: {card}"
+assert "exit: 0" in card, f"block card: {card}"
+assert "--- output ---" in card, f"block card: {card}"
+assert "BLK-42" in card, f"block card missing output: {card}"
+print("tadd_block: card has id/exit/output BLK-42")
 
 print("all checks passed")
 PY

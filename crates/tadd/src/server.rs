@@ -4,13 +4,13 @@
 //! `Session { panes: BTreeMap<u32, Pane>, camera, focus, bookmarks, subscribers }`.
 //! Every pane owns its PTY, `Screen`, geometry and frame throttle.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,6 +56,9 @@ pub struct Pane {
     pub last_change: Instant,
     pub last_sent: Instant,
     pub dirty: bool,
+    /// S3: command line being typed (from `input`), and the last committed line.
+    pub input_buf: String,
+    pub committed_cmd: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -79,6 +82,25 @@ pub struct ClosedPane {
     pub scrollback_lines: usize,
 }
 
+/// S3: one entry of a pane's command-block journal (in memory, not persisted).
+#[derive(Clone)]
+pub struct BlockEntry {
+    pub info: BlockInfo,
+    pub output: String,
+    /// Screen snapshot rows (trailing blanks trimmed) taken at OSC 133;C.
+    pub snapshot_c: Vec<String>,
+    /// `Screen::scrollback_len()` at OSC 133;C.
+    pub start_sb_len: usize,
+    /// True once `C` arrived (output capture is armed).
+    pub had_c: bool,
+}
+
+/// Ring capacity of the per-pane block journal.
+const BLOCKS_PER_PANE: usize = 200;
+/// Output capture caps.
+const BLOCK_OUTPUT_MAX_LINES: usize = 500;
+const BLOCK_OUTPUT_MAX_BYTES: usize = 200 * 1024;
+
 pub struct Session {
     pub name: String,
     pub panes: BTreeMap<u32, Pane>,
@@ -89,7 +111,18 @@ pub struct Session {
     pub broadcast: Vec<u32>,
     /// Undo-close snapshots, oldest first (max 8).
     pub closed: Vec<ClosedPane>,
+    /// S3: per-pane command-block journals (ring of 200 each), id `p<pane>-b<n>`.
+    pub blocks: BTreeMap<u32, VecDeque<BlockEntry>>,
+    /// Next block number per pane.
+    pub block_counters: BTreeMap<u32, u64>,
     pub subscribers: Vec<(u64, mpsc::Sender<Out>)>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Session {
@@ -103,6 +136,8 @@ impl Session {
             bookmarks: Vec::new(),
             broadcast: Vec::new(),
             closed: Vec::new(),
+            blocks: BTreeMap::new(),
+            block_counters: BTreeMap::new(),
             subscribers: Vec::new(),
         }
     }
@@ -319,6 +354,8 @@ fn spawn_pane(
         last_change: Instant::now(),
         last_sent: Instant::now() - FRAME_INTERVAL,
         dirty: false,
+        input_buf: String::new(),
+        committed_cmd: String::new(),
     })
 }
 
@@ -420,6 +457,7 @@ fn finish_pane(shared: &Shared, name: &str, pane_id: u32, code: i32) {
             }
         }
         if let Some(inf) = info.clone() {
+            close_running_block(s, pane_id, now_ms());
             if need_flush {
                 s.flush_frame(pane_id);
             }
@@ -429,6 +467,307 @@ fn finish_pane(shared: &Shared, name: &str, pane_id: u32, code: i32) {
     }
     if info.is_some() {
         broadcast_layout(&mut st, name);
+    }
+}
+
+// ---------------------------------------------------------------- S3 blocks
+
+/// Parse `B;cmd=...` payload into the command text.
+fn parse_cmd_payload(payload: &str) -> Option<String> {
+    payload.strip_prefix("cmd=").map(|s| s.to_string())
+}
+
+/// Parse `D;<exit>[;...]` payload: first `;`-separated number is the exit code.
+fn parse_exit_code(payload: &str) -> Option<i32> {
+    payload
+        .split(';')
+        .next()
+        .map(|s| s.trim())
+        .and_then(|s| s.parse::<i32>().ok())
+}
+
+fn scrollback_line_text(line: &[tadd_vt::Cell]) -> String {
+    let mut t = String::new();
+    for cell in line {
+        if cell.attrs & tadd_vt::attrs::WIDE_CONT == 0 {
+            t.push(cell.ch);
+        }
+    }
+    let trimmed = t.trim_end().len();
+    t.truncate(trimmed);
+    t
+}
+
+/// Capture the block's output at `D`: scrollback lines emitted since `C`
+/// plus non-empty screen lines not present in the `C` snapshot (simple delta).
+fn capture_block_output(entry: &mut BlockEntry, screen: &Screen) {
+    let mut lines: Vec<String> = Vec::new();
+    if entry.had_c {
+        let sb_len = screen.scrollback_len();
+        let start = entry.start_sb_len.min(sb_len);
+        for line in &screen.scrollback()[start..] {
+            lines.push(scrollback_line_text(line));
+        }
+        for r in 0..screen.rows() {
+            let t = screen.row_text(r);
+            if t.is_empty() {
+                continue;
+            }
+            if entry.snapshot_c.iter().any(|s| s == &t) {
+                continue;
+            }
+            lines.push(t);
+        }
+    }
+    if lines.len() > BLOCK_OUTPUT_MAX_LINES {
+        lines.truncate(BLOCK_OUTPUT_MAX_LINES);
+    }
+    let mut out = lines.join("\n");
+    if out.len() > BLOCK_OUTPUT_MAX_BYTES {
+        let mut cut = BLOCK_OUTPUT_MAX_BYTES;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    entry.info.output_lines = if out.is_empty() {
+        0
+    } else {
+        out.lines().count()
+    };
+    entry.output = out;
+}
+
+fn open_block(
+    pane: &Pane,
+    blocks: &mut BTreeMap<u32, VecDeque<BlockEntry>>,
+    counters: &mut BTreeMap<u32, u64>,
+    pane_id: u32,
+    now: u64,
+) {
+    let cwd = pane.screen.cwd().map(|c| c.to_string());
+    let n = counters.entry(pane_id).or_insert(0);
+    let idx = *n;
+    *n += 1;
+    let info = BlockInfo {
+        id: format!("p{pane_id}-b{idx}"),
+        pane: pane_id,
+        cmd: String::new(),
+        cwd,
+        exit_code: None,
+        started_ms: now,
+        ended_ms: None,
+        duration_ms: None,
+        running: true,
+        output_lines: 0,
+    };
+    let entry = BlockEntry {
+        info,
+        output: String::new(),
+        snapshot_c: Vec::new(),
+        start_sb_len: 0,
+        had_c: false,
+    };
+    let q = blocks.entry(pane_id).or_insert_with(VecDeque::new);
+    q.push_back(entry);
+    while q.len() > BLOCKS_PER_PANE {
+        q.pop_front();
+    }
+}
+
+fn close_running_block(s: &mut Session, pane_id: u32, now: u64) {
+    if let Some(q) = s.blocks.get_mut(&pane_id) {
+        if let Some(last) = q.back_mut() {
+            if last.info.running {
+                last.info.running = false;
+                last.info.ended_ms = Some(now);
+                last.info.duration_ms = Some(now.saturating_sub(last.info.started_ms));
+            }
+        }
+    }
+}
+
+/// Apply OSC 133 markers to a pane's block journal. Called at the exact byte
+/// where each marker finishes, so C/D snapshots see the screen at that moment.
+fn handle_osc133(
+    pane: &mut Pane,
+    blocks: &mut BTreeMap<u32, VecDeque<BlockEntry>>,
+    block_counters: &mut BTreeMap<u32, u64>,
+    pane_id: u32,
+    evs: Vec<tadd_vt::Osc133>,
+    now: u64,
+) {
+    for ev in evs {
+        let kind = ev.kind;
+        let payload = ev.payload;
+        match kind {
+            'A' => {
+                if let Some(q) = blocks.get_mut(&pane_id) {
+                    if let Some(last) = q.back_mut() {
+                        if last.info.running {
+                            last.info.running = false;
+                            last.info.ended_ms = Some(now);
+                            last.info.duration_ms = Some(now.saturating_sub(last.info.started_ms));
+                        }
+                    }
+                }
+                pane.input_buf.clear();
+                pane.committed_cmd.clear();
+                open_block(pane, blocks, block_counters, pane_id, now);
+            }
+            'B' => {
+                let need_new = blocks
+                    .get(&pane_id)
+                    .and_then(|q| q.back())
+                    .map(|b| !b.info.running)
+                    .unwrap_or(true);
+                if need_new {
+                    open_block(pane, blocks, block_counters, pane_id, now);
+                }
+                let from_b = parse_cmd_payload(&payload);
+                let line = if !pane.input_buf.is_empty() {
+                    pane.input_buf.clone()
+                } else {
+                    pane.committed_cmd.clone()
+                };
+                if let Some(b) = blocks.get_mut(&pane_id).and_then(|q| q.back_mut()) {
+                    if let Some(c) = from_b {
+                        b.info.cmd = c;
+                    } else if b.info.cmd.is_empty() && !line.is_empty() {
+                        b.info.cmd = line;
+                    }
+                }
+            }
+            'C' => {
+                let need_new = blocks
+                    .get(&pane_id)
+                    .and_then(|q| q.back())
+                    .map(|b| !b.info.running)
+                    .unwrap_or(true);
+                if need_new {
+                    open_block(pane, blocks, block_counters, pane_id, now);
+                }
+                let rows: Vec<String> = (0..pane.screen.rows())
+                    .map(|r| pane.screen.row_text(r))
+                    .collect();
+                let sb_len = pane.screen.scrollback_len();
+                let line = if !pane.input_buf.is_empty() {
+                    pane.input_buf.clone()
+                } else {
+                    pane.committed_cmd.clone()
+                };
+                if let Some(b) = blocks.get_mut(&pane_id).and_then(|q| q.back_mut()) {
+                    if b.info.cmd.is_empty() && !line.is_empty() {
+                        b.info.cmd = line;
+                    }
+                    b.snapshot_c = rows;
+                    b.start_sb_len = sb_len;
+                    b.had_c = true;
+                }
+            }
+            'D' => {
+                let code = parse_exit_code(&payload);
+                if let Some(b) = blocks.get_mut(&pane_id).and_then(|q| q.back_mut()) {
+                    if b.info.running {
+                        capture_block_output(b, &pane.screen);
+                        b.info.exit_code = code;
+                        b.info.ended_ms = Some(now);
+                        b.info.duration_ms = Some(now.saturating_sub(b.info.started_ms));
+                        b.info.running = false;
+                    }
+                }
+            }
+            'P' => {}
+            _ => {}
+        }
+    }
+}
+
+/// Track the line being typed via the `input` RPC (for fallback command text).
+fn track_input(pane: &mut Pane, data: &[u8]) {
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        match b {
+            0x1b => {
+                // Skip ESC sequences (arrows, function keys, pasted CSI/OSC).
+                i += 1;
+                if i >= data.len() {
+                    break;
+                }
+                match data[i] {
+                    b'[' => {
+                        i += 1;
+                        while i < data.len() {
+                            let c = data[i];
+                            i += 1;
+                            if (0x40..=0x7e).contains(&c) {
+                                break;
+                            }
+                        }
+                    }
+                    b']' => {
+                        i += 1;
+                        while i < data.len() {
+                            if data[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if data[i] == 0x1b
+                                && i + 1 < data.len()
+                                && data[i + 1] == b'\\'
+                            {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'O' => {
+                        i += 1;
+                        if i < data.len() {
+                            i += 1;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            0x03 | 0x15 => {
+                pane.input_buf.clear();
+                pane.committed_cmd.clear();
+                i += 1;
+            }
+            0x7f | 0x08 => {
+                pane.input_buf.pop();
+                i += 1;
+            }
+            b'\r' | b'\n' => {
+                let line = std::mem::take(&mut pane.input_buf);
+                pane.committed_cmd = line;
+                i += 1;
+            }
+            0x00..=0x1f => i += 1,
+            0x20..=0x7e => {
+                pane.input_buf.push(b as char);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                let need = if b >> 5 == 0b110 {
+                    2
+                } else if b >> 4 == 0b1110 {
+                    3
+                } else if b >> 3 == 0b11110 {
+                    4
+                } else {
+                    1
+                };
+                let end = (start + need).min(data.len());
+                let s = String::from_utf8_lossy(&data[start..end]);
+                pane.input_buf.push_str(&s);
+                i = end;
+            }
+        }
     }
 }
 
@@ -543,8 +882,31 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
                     if let Some(s) = st.sessions.get_mut(&name) {
                         let mut flush = false;
                         {
-                            if let Some(p) = s.panes.get_mut(&pane_id) {
-                                p.screen.feed(&buf[..n as usize]);
+                            let Session {
+                                panes,
+                                blocks,
+                                block_counters,
+                                ..
+                            } = s;
+                            if let Some(p) = panes.get_mut(&pane_id) {
+                                // Feed byte by byte so OSC 133 markers are
+                                // applied at the exact screen state (C snapshot
+                                // before the command output, D after it).
+                                let data = &buf[..n as usize];
+                                for &byte in data {
+                                    p.screen.feed(&[byte]);
+                                    let evs = p.screen.take_osc133();
+                                    if !evs.is_empty() {
+                                        handle_osc133(
+                                            p,
+                                            blocks,
+                                            block_counters,
+                                            pane_id,
+                                            evs,
+                                            now_ms(),
+                                        );
+                                    }
+                                }
                                 p.last_change = Instant::now();
                                 let resp = p.screen.take_responses();
                                 if !resp.is_empty() && p.master >= 0 {
@@ -1591,6 +1953,7 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
             let mut result: std::io::Result<()> = Ok(());
             for tid in targets {
                 if let Some(pane) = s.panes.get_mut(&tid) {
+                    track_input(pane, &p.data);
                     if pane.alive && pane.master >= 0 {
                         if let Err(e) = write_all_fd(pane.master, &p.data) {
                             if tid == p.pane {
@@ -1860,6 +2223,79 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
             )
         }
 
+        "blocks.list" => {
+            let p: BlocksParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            let session = p.session.unwrap_or_else(|| "main".to_string());
+            let limit = p.limit.unwrap_or(50).clamp(1, 500) as usize;
+            let st = lock_state(shared);
+            let s = match st.sessions.get(&session) {
+                Some(s) => s,
+                None => return no_such_session(req.id, &session),
+            };
+            if let Some(pid) = p.pane {
+                if !s.panes.contains_key(&pid) && !s.blocks.contains_key(&pid) {
+                    return no_such_pane(req.id, pid);
+                }
+            }
+            let mut items: Vec<(u64, u32, usize, &BlockEntry)> = Vec::new();
+            for (pid, q) in &s.blocks {
+                if let Some(want) = p.pane {
+                    if *pid != want {
+                        continue;
+                    }
+                }
+                for (idx, entry) in q.iter().enumerate() {
+                    items.push((entry.info.started_ms, *pid, idx, entry));
+                }
+            }
+            items.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.cmp(&a.2))
+            });
+            let total = items.len();
+            let blocks: Vec<BlockInfo> = items
+                .into_iter()
+                .take(limit)
+                .map(|(_, _, _, e)| e.info.clone())
+                .collect();
+            Reply::ok(
+                req.id,
+                serde_json::to_value(BlocksResult { blocks, total }).unwrap_or(Value::Null),
+            )
+        }
+
+        "block.get" => {
+            let p: BlockGetParams = match parse_params(req) {
+                Ok(p) => p,
+                Err(e) => return Reply::err(req.id, e),
+            };
+            let session = p.session.unwrap_or_else(|| "main".to_string());
+            let st = lock_state(shared);
+            let s = match st.sessions.get(&session) {
+                Some(s) => s,
+                None => return no_such_session(req.id, &session),
+            };
+            let found = s
+                .blocks
+                .values()
+                .flat_map(|q| q.iter())
+                .find(|e| e.info.id == p.id);
+            match found {
+                Some(e) => {
+                    let detail = BlockDetail {
+                        info: e.info.clone(),
+                        output: e.output.clone(),
+                    };
+                    Reply::ok(req.id, serde_json::to_value(detail).unwrap_or(Value::Null))
+                }
+                None => Reply::err(req.id, format!("no such block: {}", p.id)),
+            }
+        }
+
         "recipe.apply" => {
             let p: RecipeApplyParams = match parse_params(req) {
                 Ok(p) => p,
@@ -1974,6 +2410,7 @@ fn dispatch(shared: &Shared, conn_id: u64, tx: &mpsc::Sender<Out>, req: &Req) ->
                     s.closed.drain(0..drop);
                 }
                 s.broadcast.retain(|id| *id != p.pane);
+                close_running_block(s, p.pane, now_ms());
                 removed
             };
             if removed.alive && removed.pid > 0 {
@@ -2530,5 +2967,164 @@ fn dispatch_wait(shared: &Shared, req: &Req) -> Reply {
             );
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+
+    fn dummy_pane() -> Pane {
+        Pane {
+            id: 0,
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 3,
+            shell: "/bin/sh".into(),
+            cwd: None,
+            argv: None,
+            pid: 0,
+            master: -1,
+            alive: true,
+            exit_code: None,
+            attention: false,
+            cpu_pct: 0.0,
+            screen: Screen::new(20, 3),
+            title: "sh".into(),
+            seq: 0,
+            last_change: Instant::now(),
+            last_sent: Instant::now(),
+            dirty: false,
+            input_buf: String::new(),
+            committed_cmd: String::new(),
+        }
+    }
+
+    fn pump(
+        pane: &mut Pane,
+        blocks: &mut BTreeMap<u32, VecDeque<BlockEntry>>,
+        counters: &mut BTreeMap<u32, u64>,
+        bytes: &[u8],
+        now: u64,
+    ) {
+        for &b in bytes {
+            pane.screen.feed(&[b]);
+            let evs = pane.screen.take_osc133();
+            if !evs.is_empty() {
+                handle_osc133(pane, blocks, counters, 0, evs, now);
+            }
+        }
+    }
+
+    #[test]
+    fn payload_parsers() {
+        assert_eq!(parse_cmd_payload("cmd=ls -la"), Some("ls -la".into()));
+        assert_eq!(parse_cmd_payload("aid=1"), None);
+        assert_eq!(parse_cmd_payload(""), None);
+        assert_eq!(parse_exit_code("0"), Some(0));
+        assert_eq!(parse_exit_code("7;aid=1;err=boom"), Some(7));
+        assert_eq!(parse_exit_code("-1"), Some(-1));
+        assert_eq!(parse_exit_code(""), None);
+        assert_eq!(parse_exit_code("abc"), None);
+    }
+
+    #[test]
+    fn track_input_edits_commits_and_resets() {
+        let mut p = dummy_pane();
+        track_input(&mut p, b"ls -l");
+        assert_eq!(p.input_buf, "ls -l");
+        track_input(&mut p, b"\x7f\x7f");
+        assert_eq!(p.input_buf, "ls ");
+        track_input(&mut p, b"\x1b[Ax");
+        assert_eq!(p.input_buf, "ls x", "CSI sequence ignored, x appended");
+        track_input(&mut p, b"\r");
+        assert_eq!(p.input_buf, "");
+        assert_eq!(p.committed_cmd, "ls x");
+        track_input(&mut p, b"\x1bOA");
+        assert_eq!(p.input_buf, "", "SS3 sequence ignored");
+        track_input(&mut p, b"abc\x03next");
+        assert_eq!(p.input_buf, "next");
+        assert_eq!(p.committed_cmd, "", "Ctrl+C resets line and committed cmd");
+        track_input(&mut p, b"\x15");
+        assert_eq!(p.input_buf, "");
+    }
+
+    #[test]
+    fn osc133_block_lifecycle_and_output_capture() {
+        let mut p = dummy_pane();
+        let mut blocks: BTreeMap<u32, VecDeque<BlockEntry>> = BTreeMap::new();
+        let mut counters: BTreeMap<u32, u64> = BTreeMap::new();
+        pump(&mut p, &mut blocks, &mut counters, b"$ \x1b]133;A\x07", 1000);
+        {
+            let b = blocks[&0].back().unwrap();
+            assert_eq!(b.info.id, "p0-b0");
+            assert!(b.info.running);
+            assert_eq!(b.info.started_ms, 1000);
+        }
+        p.committed_cmd = "echo HI".into();
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;C\x07", 1010);
+        pump(&mut p, &mut blocks, &mut counters, b"HI\r\n", 1010);
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;D;0\x07", 1042);
+        {
+            let b = blocks[&0].back().unwrap();
+            assert_eq!(b.info.cmd, "echo HI");
+            assert_eq!(b.info.exit_code, Some(0));
+            assert_eq!(b.info.ended_ms, Some(1042));
+            assert_eq!(b.info.duration_ms, Some(42));
+            assert!(!b.info.running);
+            assert!(b.output.contains("HI"), "output: {:?}", b.output);
+            assert_eq!(b.info.output_lines, b.output.lines().count());
+        }
+        // A opens b1 (no C/D -> A closes it with exit None).
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;A\x07", 2000);
+        assert_eq!(blocks[&0].back().unwrap().info.id, "p0-b1");
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;A\x07", 2100);
+        let q = &blocks[&0];
+        let b1 = &q[q.len() - 2];
+        assert!(!b1.info.running);
+        assert_eq!(b1.info.exit_code, None);
+        assert_eq!(b1.info.ended_ms, Some(2100));
+        assert_eq!(b1.info.duration_ms, Some(100));
+        assert_eq!(q.back().unwrap().info.id, "p0-b2");
+    }
+
+    #[test]
+    fn osc133_b_cmd_payload_and_d_extra_fields() {
+        let mut p = dummy_pane();
+        let mut blocks: BTreeMap<u32, VecDeque<BlockEntry>> = BTreeMap::new();
+        let mut counters: BTreeMap<u32, u64> = BTreeMap::new();
+        pump(
+            &mut p,
+            &mut blocks,
+            &mut counters,
+            b"\x1b]133;A\x07\x1b]133;B;cmd=ls -la\x07\x1b]133;C\x07",
+            100,
+        );
+        pump(
+            &mut p,
+            &mut blocks,
+            &mut counters,
+            b"x\x1b]133;D;7;aid=1\x07",
+            150,
+        );
+        let b = blocks[&0].back().unwrap();
+        assert_eq!(b.info.cmd, "ls -la");
+        assert_eq!(b.info.exit_code, Some(7));
+        assert_eq!(b.info.duration_ms, Some(50));
+    }
+
+    #[test]
+    fn journal_ring_caps_at_200_per_pane() {
+        let mut p = dummy_pane();
+        let mut blocks: BTreeMap<u32, VecDeque<BlockEntry>> = BTreeMap::new();
+        let mut counters: BTreeMap<u32, u64> = BTreeMap::new();
+        for i in 0..205u64 {
+            pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;A\x07", 1000 + i);
+        }
+        let q = &blocks[&0];
+        assert_eq!(q.len(), 200);
+        assert_eq!(q.front().unwrap().info.id, "p0-b5");
+        assert_eq!(q.back().unwrap().info.id, "p0-b204");
     }
 }

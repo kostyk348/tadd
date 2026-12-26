@@ -3,7 +3,8 @@
 MCP server (stdio, JSON-RPC 2.0, one message per line) that exposes a running
 `tadd` terminal daemon to AI agents: list sessions, inspect the world, read
 pane screens, run commands, split/create/focus/close/resize panes, search pane
-output, set broadcast input and undo pane close.
+output, set broadcast input, undo pane close, and inspect command blocks
+(command, cwd, exit code, duration, captured output) from the OSC 133 journal.
 
 Only `serde_json` and `libc` are used; the daemon wire format is handled as
 plain JSON. Logs go to **stderr** only, stdout carries JSON-RPC responses.
@@ -108,6 +109,8 @@ All tools accept an optional `session` argument (default `"main"`).
 | `tadd_search` | `{session?, query, pane?, limit?}` | `search` → `pane N line L [SB] text` lines + `matches: K (total T)` |
 | `tadd_broadcast` | `{session?, panes: [u32]}` | `broadcast.set` (empty list disables) → `broadcast: [..]` / `broadcast: off` |
 | `tadd_undelete` | `{session?, pane?}` | `pane.undelete` → restored pane id + geometry |
+| `tadd_blocks` | `{session?, pane?, limit?}` | `blocks.list` → `id  pane N  exit E  DUR  cmd` lines + `blocks: K (total T)` |
+| `tadd_block` | `{session?, id}` | `block.get` → block card (cmd, cwd, exit, duration) + captured output |
 
 Example tool call (as sent by an MCP client):
 
@@ -125,12 +128,13 @@ Response:
 
 * `crates/tadd-mcp/tests/mcp_stdio.rs` spawns the real binary against a mock
   daemon (`UnixListener` in a temp dir) and checks `initialize`, `tools/list`
-  (all 13 tools, valid object schemas), `tools/call` for every tool,
+  (all 15 tools, valid object schemas), `tools/call` for every tool,
   argument defaults/overrides, unknown method/tool, malformed JSON, bad
   params, daemon errors, unreachable daemon, `--help`, `TADD_SOCK` and clean
   exit on stdin EOF.
 * `scripts/test_mcp.sh` starts a real `target/debug/tadd --shell /bin/sh`, feeds
   a fixed stdin sequence to `target/debug/tadd-mcp` and validates the
-  responses with python3: `initialize`, `tools/list`, `tadd_world`,
+  responses with python3: `initialize`, `tools/list` (15 tools), `tadd_world`,
   `tadd_run` (`echo HELLO-42` + `wait_contains`), `tadd_snapshot`,
-  `tadd_search`, `tadd_split`, `tadd_list_sessions`.
+  `tadd_search`, `tadd_split`, `tadd_list_sessions`, `tadd_blocks`,
+  `tadd_block` (after emitting OSC 133 markers from the shell).

@@ -271,6 +271,84 @@ pub fn broadcast_line(panes: &[u32]) -> String {
     }
 }
 
+/// Like `field`, but renders missing/null as `-` (for block cards).
+fn field_dash(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        None | Some(Value::Null) => "-".to_string(),
+        Some(x) => scalar(x),
+    }
+}
+
+/// Text for `blocks.list`: one line per block plus the totals line.
+pub fn blocks_text(data: &Value) -> String {
+    let blocks = data
+        .get("blocks")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total = data
+        .get("total")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(blocks.len() as u64);
+    let mut out = String::new();
+    for b in &blocks {
+        let exit = field_dash(b, "exit_code");
+        let dur = match b.get("duration_ms").and_then(|v| v.as_u64()) {
+            Some(d) => format!("{d}ms"),
+            None => "-".to_string(),
+        };
+        let cmd = clean(b.get("cmd").and_then(|v| v.as_str()).unwrap_or(""));
+        out.push_str(&format!(
+            "{}  pane {}  exit {}  {}  {}\n",
+            field_or(b, "id", "?"),
+            field(b, "pane"),
+            exit,
+            dur,
+            cmd
+        ));
+    }
+    out.push_str(&format!("blocks: {} (total {total})", blocks.len()));
+    out
+}
+
+/// Text card for `block.get`: one field per line then the captured output.
+pub fn block_text(data: &Value) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("id: {}\n", field_or(data, "id", "?")));
+    out.push_str(&format!("pane: {}\n", field_dash(data, "pane")));
+    out.push_str(&format!(
+        "cmd: {}\n",
+        field_or(data, "cmd", "")
+    ));
+    out.push_str(&format!("cwd: {}\n", field_dash(data, "cwd")));
+    out.push_str(&format!("exit: {}\n", field_dash(data, "exit_code")));
+    out.push_str(&format!(
+        "started_ms: {}\n",
+        field_dash(data, "started_ms")
+    ));
+    out.push_str(&format!("ended_ms: {}\n", field_dash(data, "ended_ms")));
+    out.push_str(&format!(
+        "duration_ms: {}\n",
+        field_dash(data, "duration_ms")
+    ));
+    out.push_str(&format!(
+        "running: {}\n",
+        field_or(data, "running", "false")
+    ));
+    out.push_str(&format!(
+        "output_lines: {}\n",
+        field_dash(data, "output_lines")
+    ));
+    out.push_str("--- output ---\n");
+    if let Some(o) = data.get("output").and_then(|v| v.as_str()) {
+        out.push_str(o);
+        if !o.is_empty() && !o.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +461,49 @@ mod tests {
     fn broadcast_line_formats_empty_and_list() {
         assert_eq!(broadcast_line(&[]), "broadcast: off");
         assert_eq!(broadcast_line(&[1, 3]), "broadcast: [1, 3]");
+    }
+
+    #[test]
+    fn blocks_text_lists_newest_first_and_total() {
+        let d = json!({
+            "blocks": [
+                {"id": "p0-b2", "pane": 0, "cmd": "echo HELLO-42", "cwd": "/tmp", "exit_code": 0, "started_ms": 1000, "ended_ms": 1012, "duration_ms": 12, "running": false, "output_lines": 2},
+                {"id": "p1-b0", "pane": 1, "cmd": "false", "cwd": null, "exit_code": 1, "started_ms": 900, "ended_ms": 905, "duration_ms": 5, "running": false, "output_lines": 0},
+                {"id": "p1-b1", "pane": 1, "cmd": "", "cwd": null, "exit_code": null, "started_ms": 950, "ended_ms": null, "duration_ms": null, "running": true, "output_lines": 0}
+            ],
+            "total": 7
+        });
+        let t = blocks_text(&d);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "p0-b2  pane 0  exit 0  12ms  echo HELLO-42");
+        assert_eq!(lines[1], "p1-b0  pane 1  exit 1  5ms  false");
+        assert_eq!(lines[2], "p1-b1  pane 1  exit -  -  ");
+        assert_eq!(lines[3], "blocks: 3 (total 7)");
+        assert_eq!(blocks_text(&json!({"blocks": [], "total": 0})), "blocks: 0 (total 0)");
+    }
+
+    #[test]
+    fn block_text_renders_card_and_output() {
+        let d = json!({
+            "id": "p0-b2", "pane": 0, "cmd": "echo HELLO-42", "cwd": "/tmp",
+            "exit_code": 0, "started_ms": 1000, "ended_ms": 1012,
+            "duration_ms": 12, "running": false, "output_lines": 2,
+            "output": "HELLO-42\nsecond"
+        });
+        let t = block_text(&d);
+        assert!(t.contains("id: p0-b2\n"));
+        assert!(t.contains("pane: 0\n"));
+        assert!(t.contains("cmd: echo HELLO-42\n"));
+        assert!(t.contains("cwd: /tmp\n"));
+        assert!(t.contains("exit: 0\n"));
+        assert!(t.contains("duration_ms: 12\n"));
+        assert!(t.contains("running: false\n"));
+        assert!(t.contains("output_lines: 2\n"));
+        assert!(t.ends_with("--- output ---\nHELLO-42\nsecond\n"));
+        let empty = block_text(&json!({"id": "p0-b0", "pane": 0, "cmd": "", "running": true, "output": ""}));
+        assert!(empty.contains("cwd: -\n"));
+        assert!(empty.contains("exit: -\n"));
+        assert!(empty.ends_with("--- output ---\n"));
     }
 }

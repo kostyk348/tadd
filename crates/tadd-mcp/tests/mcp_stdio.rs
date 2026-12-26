@@ -141,6 +141,31 @@ fn respond(method: &str, params: &Value, id: u64) -> Value {
                 "total": 2
             }))
         }
+        "blocks.list" => {
+            if session == "missing" {
+                return err("no such session: missing");
+            }
+            ok(json!({
+                "blocks": [
+                    {"id": "p0-b3", "pane": 0, "cmd": "echo HELLO-42", "cwd": "/tmp", "exit_code": 0, "started_ms": 1000, "ended_ms": 1012, "duration_ms": 12, "running": false, "output_lines": 1},
+                    {"id": "p1-b0", "pane": 1, "cmd": "false", "cwd": null, "exit_code": 1, "started_ms": 900, "ended_ms": 905, "duration_ms": 5, "running": false, "output_lines": 0}
+                ],
+                "total": 2
+            }))
+        }
+        "block.get" => {
+            let id = params.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if id == "p0-b3" {
+                ok(json!({
+                    "id": "p0-b3", "pane": 0, "cmd": "echo HELLO-42", "cwd": "/tmp",
+                    "exit_code": 0, "started_ms": 1000, "ended_ms": 1012,
+                    "duration_ms": 12, "running": false, "output_lines": 1,
+                    "output": "HELLO-42"
+                }))
+            } else {
+                err(&format!("no such block: {id}"))
+            }
+        }
         "split" | "pane.new" | "pane.undelete" => {
             let new_id = if method == "pane.new" { 2 } else { 1 };
             let w = world_json(session, &[(0, 0, 0), (new_id, 80, 0)], &[]);
@@ -397,7 +422,7 @@ fn initialize_and_ping() {
 }
 
 #[test]
-fn tools_list_has_13_valid_tools() {
+fn tools_list_has_15_valid_tools() {
     let mock = MockDaemon::start("list");
     let mut mcp = Mcp::spawn(&mock.sock);
 
@@ -422,10 +447,12 @@ fn tools_list_has_13_valid_tools() {
         "tadd_search",
         "tadd_broadcast",
         "tadd_undelete",
+        "tadd_blocks",
+        "tadd_block",
     ];
     expected.sort_unstable();
     assert_eq!(names, expected);
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
 
     for t in tools {
         let name = t["name"].as_str().unwrap();
@@ -461,6 +488,7 @@ fn tools_list_has_13_valid_tools() {
         ("tadd_pane_close", vec!["pane"]),
         ("tadd_pane_resize", vec!["pane", "cols", "rows"]),
         ("tadd_send_keys", vec!["text"]),
+        ("tadd_block", vec!["id"]),
     ] {
         let t = tool(name);
         let mut got: Vec<String> = t["inputSchema"]["required"]
@@ -475,7 +503,7 @@ fn tools_list_has_13_valid_tools() {
         want.sort();
         assert_eq!(got, want, "{name}: required");
     }
-    for name in ["tadd_world", "tadd_snapshot", "tadd_pane_new", "tadd_undelete", "tadd_list_sessions"] {
+    for name in ["tadd_world", "tadd_snapshot", "tadd_pane_new", "tadd_undelete", "tadd_list_sessions", "tadd_blocks"] {
         let t = tool(name);
         assert_eq!(t["inputSchema"]["required"], json!([]), "{name}: required should be []");
     }
@@ -651,7 +679,7 @@ fn search_call_formats_matches_and_passes_filters() {
 }
 
 #[test]
-fn all_13_tools_reach_expected_daemon_methods() {
+fn all_15_tools_reach_expected_daemon_methods() {
     let mock = MockDaemon::start("all");
     let mut mcp = Mcp::spawn(&mock.sock);
 
@@ -690,6 +718,22 @@ fn all_13_tools_reach_expected_daemon_methods() {
     assert_eq!(text_of(&r), "broadcast: [1, 2]");
     let r = do_call(&mut mcp, "tadd_undelete", json!({}));
     assert_eq!(text_of(&r), "pane 1 x=80 y=0 cols=80 rows=24");
+    let r = do_call(&mut mcp, "tadd_blocks", json!({}));
+    let bt = text_of(&r);
+    assert_eq!(
+        bt.lines().collect::<Vec<_>>(),
+        vec![
+            "p0-b3  pane 0  exit 0  12ms  echo HELLO-42",
+            "p1-b0  pane 1  exit 1  5ms  false",
+            "blocks: 2 (total 2)",
+        ]
+    );
+    let r = do_call(&mut mcp, "tadd_block", json!({"id": "p0-b3"}));
+    let card = text_of(&r);
+    assert!(card.contains("id: p0-b3\n"), "card: {card}");
+    assert!(card.contains("cmd: echo HELLO-42\n"), "card: {card}");
+    assert!(card.contains("exit: 0\n"), "card: {card}");
+    assert!(card.contains("--- output ---\nHELLO-42\n"), "card: {card}");
 
     assert_eq!(
         mock.methods(),
@@ -708,8 +752,34 @@ fn all_13_tools_reach_expected_daemon_methods() {
             "search",
             "broadcast.set",
             "pane.undelete",
+            "blocks.list",
+            "block.get",
         ]
     );
+
+    // Argument pass-through for the block tools.
+    let r = do_call(&mut mcp, "tadd_blocks", json!({"session": "work", "pane": 1, "limit": 5}));
+    assert!(text_of(&r).starts_with("p0-b3  pane 0"), "blocks text: {}", text_of(&r));
+    let bp = mock.last_params("blocks.list").unwrap();
+    assert_eq!(bp["session"], "work");
+    assert_eq!(bp["pane"], 1);
+    assert_eq!(bp["limit"], 5);
+
+    // Unknown block -> daemon error isError.
+    let r = mcp.request(call(90, "tadd_block", json!({"id": "p9-b9"})));
+    assert_eq!(r["result"]["isError"], true);
+    assert!(text_of(&r).contains("no such block: p9-b9"));
+    // Missing/empty id -> invalid arguments.
+    let r = mcp.request(call(91, "tadd_block", json!({})));
+    assert!(r.get("error").is_some() || r["result"]["isError"] == true, "resp: {r}");
+    let r = mcp.request(call(92, "tadd_block", json!({"id": "  "})));
+    assert!(r.get("error").is_some() || r["result"]["isError"] == true, "resp: {r}");
+    let r = mcp.request(call(93, "tadd_blocks", json!({"limit": 0})));
+    assert!(r.get("error").is_some() || r["result"]["isError"] == true, "resp: {r}");
+    // Daemon error from blocks.list.
+    let r = mcp.request(call(94, "tadd_blocks", json!({"session": "missing"})));
+    assert_eq!(r["result"]["isError"], true);
+    assert!(text_of(&r).contains("no such session: missing"));
 
     // Argument pass-through details.
     let split = mock.last_params("split").unwrap();
@@ -900,6 +970,8 @@ fn help_lists_arguments_and_all_tools() {
         "tadd_search",
         "tadd_broadcast",
         "tadd_undelete",
+        "tadd_blocks",
+        "tadd_block",
     ] {
         assert!(text.contains(name), "help misses {name}");
     }

@@ -77,6 +77,15 @@ enum State {
     DcsEsc,
 }
 
+/// One OSC 133 shell-integration marker, e.g. `A` (prompt start), `B;cmd=ls`
+/// (command start), `C` (output start), `D;0` (command finished) or `P;...`
+/// (arbitrary property marker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc133 {
+    pub kind: char,
+    pub payload: String,
+}
+
 /// Main-screen snapshot kept while the alternate screen is active (1049).
 struct MainSaved {
     grid: Vec<Cell>,
@@ -127,6 +136,7 @@ pub struct Screen {
     last_printed: Option<char>,
     cwd: Option<String>,
     last_osc133: Option<String>,
+    osc133_events: Vec<Osc133>,
     sync_output: bool,
 }
 
@@ -173,6 +183,7 @@ impl Screen {
             last_printed: None,
             cwd: None,
             last_osc133: None,
+            osc133_events: Vec::new(),
             sync_output: false,
         }
     }
@@ -451,9 +462,31 @@ impl Screen {
             "0" | "1" | "2" => self.title = rest.to_string(),
             "7" => self.cwd = Some(parse_osc7(rest)),
             "8" | "52" => {} // hyperlinks / clipboard: ignored for safety
-            "133" => self.last_osc133 = Some(rest.to_string()),
+            "133" => {
+                self.last_osc133 = Some(rest.to_string());
+                self.push_osc133(rest);
+            }
             _ => {}
         }
+    }
+
+    /// Record one OSC 133 marker. Unknown kinds are ignored; the screen is
+    /// never touched by markers.
+    fn push_osc133(&mut self, rest: &str) {
+        let mut chars = rest.chars();
+        let kind = match chars.next() {
+            Some(c) => c,
+            None => return,
+        };
+        if !matches!(kind, 'A' | 'B' | 'C' | 'D' | 'P') {
+            return;
+        }
+        let tail = &rest[kind.len_utf8()..];
+        let payload = tail.strip_prefix(';').unwrap_or(tail).to_string();
+        if self.osc133_events.len() >= 256 {
+            self.osc133_events.drain(0..64);
+        }
+        self.osc133_events.push(Osc133 { kind, payload });
     }
 
     // ---------------------------------------------------------------------
@@ -1270,6 +1303,11 @@ impl Screen {
     pub fn last_osc133(&self) -> Option<&str> {
         self.last_osc133.as_deref()
     }
+    /// Drain the OSC 133 markers seen since the last call (in arrival order).
+    /// `last_osc133()` still holds the latest raw payload.
+    pub fn take_osc133(&mut self) -> Vec<Osc133> {
+        std::mem::take(&mut self.osc133_events)
+    }
     /// DECSET 2026 (synchronized output) state.
     pub fn synchronized_output(&self) -> bool {
         self.sync_output
@@ -1543,5 +1581,87 @@ mod restore_tests {
         assert_eq!(s.row_text(1), "中文");
         // last non-empty screen row is 1; last changed cell is '文' at col 2 -> cursor col 3
         assert_eq!(s.cursor(), (1, 3));
+    }
+}
+
+#[cfg(test)]
+mod osc133_tests {
+    use super::*;
+
+    fn feed(s: &mut Screen, seq: &[u8]) {
+        s.feed(seq);
+    }
+
+    #[test]
+    fn osc133_abc_events_are_collected() {
+        let mut s = Screen::new(20, 3);
+        feed(&mut s, b"\x1b]133;A\x07");
+        feed(&mut s, b"\x1b]133;B\x07");
+        feed(&mut s, b"\x1b]133;C\x1b\\");
+        let evs = s.take_osc133();
+        let kinds: Vec<char> = evs.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec!['A', 'B', 'C']);
+        assert!(evs.iter().all(|e| e.payload.is_empty()));
+        assert_eq!(s.last_osc133(), Some("C"));
+        assert!(s.take_osc133().is_empty(), "take drains the accumulator");
+        assert_eq!(s.row_text(0), "", "markers never touch the screen");
+        assert_eq!(s.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn osc133_d_exit_codes() {
+        let mut s = Screen::new(20, 3);
+        feed(&mut s, b"\x1b]133;D;0\x07");
+        feed(&mut s, b"\x1b]133;D;7\x1b\\");
+        let evs = s.take_osc133();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0], Osc133 { kind: 'D', payload: "0".into() });
+        assert_eq!(evs[1], Osc133 { kind: 'D', payload: "7".into() });
+        assert_eq!(s.last_osc133(), Some("D;7"));
+    }
+
+    #[test]
+    fn osc133_payloads_with_semicolons_and_cmd() {
+        let mut s = Screen::new(20, 3);
+        feed(&mut s, b"\x1b]133;B;cmd=ls -la\x07");
+        feed(&mut s, b"\x1b]133;D;1;aid=123;foo=a;b\x1b\\");
+        feed(&mut s, b"\x1b]133;P;k=v;x=y\x07");
+        let evs = s.take_osc133();
+        assert_eq!(
+            evs,
+            vec![
+                Osc133 { kind: 'B', payload: "cmd=ls -la".into() },
+                Osc133 { kind: 'D', payload: "1;aid=123;foo=a;b".into() },
+                Osc133 { kind: 'P', payload: "k=v;x=y".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn osc133_unknown_kind_and_garbage_do_not_break_screen() {
+        let mut s = Screen::new(10, 2);
+        feed(&mut s, b"hi\x1b]133;Z;whatever\x07");
+        feed(&mut s, b"\x1b]133;\x07"); // no kind char
+        feed(&mut s, b"\x1b]133;Q\x1b\\");
+        feed(&mut s, b"\x1b]999;junk\x07");
+        let evs = s.take_osc133();
+        assert!(evs.is_empty(), "unknown kinds are ignored: {evs:?}");
+        assert_eq!(s.row_text(0), "hi");
+        feed(&mut s, b"!\x1b]133;D;0\x07");
+        assert_eq!(s.row_text(0), "hi!");
+        let evs = s.take_osc133();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, 'D');
+    }
+
+    #[test]
+    fn osc133_split_across_feeds() {
+        let mut s = Screen::new(20, 3);
+        feed(&mut s, b"\x1b]133;D;");
+        feed(&mut s, b"42\x1b");
+        assert!(s.take_osc133().is_empty());
+        feed(&mut s, b"\\");
+        let evs = s.take_osc133();
+        assert_eq!(evs, vec![Osc133 { kind: 'D', payload: "42".into() }]);
     }
 }

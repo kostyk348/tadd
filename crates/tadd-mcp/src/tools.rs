@@ -1,4 +1,4 @@
-//! The 13 MCP tools: JSON schemas for `tools/list` and execution against the
+//! The 15 MCP tools: JSON schemas for `tools/list` and execution against the
 //! tadd daemon for `tools/call`.
 
 use serde_json::{json, Value};
@@ -7,7 +7,7 @@ use crate::daemon::Daemon;
 use crate::render;
 
 /// All tool names, in the order they are advertised.
-pub const TOOL_NAMES: [&str; 13] = [
+pub const TOOL_NAMES: [&str; 15] = [
     "tadd_list_sessions",
     "tadd_world",
     "tadd_snapshot",
@@ -21,6 +21,8 @@ pub const TOOL_NAMES: [&str; 13] = [
     "tadd_search",
     "tadd_broadcast",
     "tadd_undelete",
+    "tadd_blocks",
+    "tadd_block",
 ];
 
 pub fn tool_names() -> &'static [&'static str] {
@@ -236,6 +238,31 @@ pub fn tool_list() -> Value {
                 "required": []
             }
         }),
+        json!({
+            "name": "tadd_blocks",
+            "description": "List recent command blocks from the shell-integration journal (OSC 133), newest first. Returns lines 'id  pane N  exit E  DUR  cmd' and a totals line.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": session_prop(),
+                    "pane": {"type": "integer", "minimum": 0, "description": "Restrict to one pane."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Max blocks to return (default 50, max 500)."}
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "tadd_block",
+            "description": "Get one command block (cmd, cwd, exit code, duration, captured output) by its id from the block journal.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": session_prop(),
+                    "id": {"type": "string", "description": "Block id, e.g. \"p0-b7\"."}
+                },
+                "required": ["id"]
+            }
+        }),
     ];
     json!({"tools": tools})
 }
@@ -418,6 +445,8 @@ pub fn call_tool(d: &Daemon, name: &str, args: &Value) -> Result<String, CallErr
         "tadd_search" => tool_search(d, args),
         "tadd_broadcast" => tool_broadcast(d, args),
         "tadd_undelete" => tool_undelete(d, args),
+        "tadd_blocks" => tool_blocks(d, args),
+        "tadd_block" => tool_block(d, args),
         other => Err(CallError::UnknownTool(format!("unknown tool: {other}"))),
     }
 }
@@ -648,4 +677,34 @@ fn tool_undelete(d: &Daemon, args: &Value) -> Result<String, CallError> {
     }
     let data = call(d, "pane.undelete", params)?;
     Ok(render::pane_result_text(&data))
+}
+
+fn tool_blocks(d: &Daemon, args: &Value) -> Result<String, CallError> {
+    let session = session_arg(args)?;
+    let mut params = json!({"session": session});
+    if let Some(pane) = opt_u32(args, "pane")? {
+        params["pane"] = json!(pane);
+    }
+    if let Some(limit) = opt_u32(args, "limit")? {
+        if limit == 0 {
+            return Err(inv("`limit` must be at least 1"));
+        }
+        params["limit"] = json!(limit);
+    }
+    let data = call(d, "blocks.list", params)?;
+    Ok(render::blocks_text(&data))
+}
+
+fn tool_block(d: &Daemon, args: &Value) -> Result<String, CallError> {
+    let session = session_arg(args)?;
+    let id = req_str(args, "id")?;
+    if id.trim().is_empty() {
+        return Err(inv("`id` must not be empty"));
+    }
+    let data = call(
+        d,
+        "block.get",
+        json!({"session": session, "id": id}),
+    )?;
+    Ok(render::block_text(&data))
 }

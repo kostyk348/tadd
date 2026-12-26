@@ -268,7 +268,8 @@ mod tests {
         let s = server();
         let r = parse(&s.handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap());
         let tools = r["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), crate::tools::TOOL_NAMES.len());
         for t in tools {
             assert!(t["name"].is_string());
             assert!(!t["description"].as_str().unwrap_or("").is_empty());

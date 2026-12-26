@@ -228,6 +228,21 @@ fn parse_argv(s: &str) -> Vec<String> {
     out
 }
 
+/// Collapse control characters to spaces and truncate to `max` chars.
+fn one_line(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if flat.chars().count() > max {
+        let mut t: String = flat.chars().take(max).collect();
+        t.push_str("...");
+        t
+    } else {
+        flat
+    }
+}
+
 fn print_world_text(w: &World) {
     for p in &w.panes {
         let state = if p.alive {
@@ -301,6 +316,8 @@ fn main() {
              \x20 search QUERY [--pane N] [--limit N]\n\
              \x20 up FILE.toml [--session N]\n\
              \x20 undelete [--pane N]\n\
+             \x20 blocks [--pane N] [--limit N] [--json]\n\
+             \x20 block <id> [--json]\n\
              \x20 stats [--timeout MS]"
         );
         std::process::exit(if args.is_empty() { 1 } else { 0 });
@@ -346,6 +363,7 @@ fn main() {
             let mut cwd: Option<String> = None;
             let mut cols: Option<u16> = None;
             let mut rows: Option<u16> = None;
+            let mut argv: Option<Vec<String>> = None;
             let mut i = 1;
             while i < args.len() {
                 if global_flag(&mut cli, &args, &mut i) {
@@ -356,6 +374,10 @@ fn main() {
                     "--name" => name = Some(take_val(&args, &mut i, "--name")),
                     "--shell" => shell = Some(take_val(&args, &mut i, "--shell")),
                     "--cwd" => cwd = Some(take_val(&args, &mut i, "--cwd")),
+                    "--argv" => {
+                        let v = take_val(&args, &mut i, "--argv");
+                        argv = Some(parse_argv(&v));
+                    }
                     "--cols" => {
                         let v = take_val(&args, &mut i, "--cols");
                         cols = Some(parse_num(&v, "--cols"));
@@ -375,7 +397,7 @@ fn main() {
                 cwd,
                 cols,
                 rows,
-                argv: None,
+                argv,
                 env: Vec::new(),
             };
             let data = rpc(&sock, "session.new", serde_json::to_value(params).unwrap());
@@ -1293,6 +1315,124 @@ fn main() {
                     ),
                     None => println!("pane {}", res.pane),
                 }
+            }
+        }
+        "blocks" => {
+            let mut pane: Option<u32> = None;
+            let mut limit: Option<u32> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--pane" => {
+                        let v = take_val(&args, &mut i, "--pane");
+                        pane = Some(parse_num(&v, "--pane"));
+                    }
+                    "--limit" => {
+                        let v = take_val(&args, &mut i, "--limit");
+                        limit = Some(parse_num(&v, "--limit"));
+                    }
+                    other => die(format!("unknown flag for blocks: {other}")),
+                }
+                i += 1;
+            }
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = BlocksParams {
+                session: Some(cli.session.clone()),
+                pane,
+                limit,
+            };
+            let data = rpc(&sock, "blocks.list", serde_json::to_value(params).unwrap());
+            if cli.json {
+                println!("{data}");
+            } else {
+                let res: BlocksResult = serde_json::from_value(data)
+                    .unwrap_or_else(|e| die(format!("bad blocks result: {e}")));
+                for b in &res.blocks {
+                    let exit = b
+                        .exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".to_string());
+                    let dur = b
+                        .duration_ms
+                        .map(|d| format!("{d}ms"))
+                        .unwrap_or_else(|| "-".to_string());
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        b.id,
+                        b.pane,
+                        exit,
+                        dur,
+                        one_line(&b.cmd, 80)
+                    );
+                }
+            }
+        }
+        "block" => {
+            let mut id: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    other if other.starts_with("--") => {
+                        die(format!("unknown flag for block: {other}"))
+                    }
+                    other => {
+                        if id.is_none() {
+                            id = Some(other.to_string());
+                        } else {
+                            die(format!("unexpected argument for block: {other}"));
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let id = id.unwrap_or_else(|| die("block requires an id"));
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = BlockGetParams {
+                session: Some(cli.session.clone()),
+                id,
+            };
+            let data = rpc(&sock, "block.get", serde_json::to_value(params).unwrap());
+            if cli.json {
+                println!("{data}");
+            } else {
+                let d: BlockDetail = serde_json::from_value(data)
+                    .unwrap_or_else(|e| die(format!("bad block result: {e}")));
+                let info = &d.info;
+                println!("id: {}", info.id);
+                println!("pane: {}", info.pane);
+                println!("cmd: {}", info.cmd);
+                println!("cwd: {}", info.cwd.as_deref().unwrap_or("-"));
+                println!(
+                    "exit: {}",
+                    info.exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
+                println!("started_ms: {}", info.started_ms);
+                println!(
+                    "ended_ms: {}",
+                    info.ended_ms
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
+                println!(
+                    "duration_ms: {}",
+                    info.duration_ms
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                );
+                println!("running: {}", info.running);
+                println!("output_lines: {}", info.output_lines);
+                println!("--- output ---");
+                println!("{}", d.output);
             }
         }
         "stats" => {
