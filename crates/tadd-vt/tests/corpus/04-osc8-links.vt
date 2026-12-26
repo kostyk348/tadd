@@ -1,0 +1,5 @@
+# size 30x6
+]0;corpus-title]8;id=1;https://example.com/onelink one]8;; plain ]8;id=2;https://example.com/two\link two]8;;
+wrap: ]8;;https://example.com/longaaaa bbbb cccc dddd eeee]8;; tail
+wide:中文字 end
+[2;1H[1K[5;1H]8;;https://example.com/lastLAST]8;;[5;3H!

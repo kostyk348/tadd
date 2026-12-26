@@ -1,0 +1,24 @@
+== text ==
+single double curly dotted dashed
+bold-red-curly plain-again strike both strike-only none
+four-zero-offplain-underlineoff-againbluergb-bg tail
+end
+
+== attrs ==
+0:0-6=0408
+0:6-13=0808
+0:13-19=0c08
+0:19-26=1008
+0:26-33=1408
+1:0-14=0c09
+1:14-26=0c08
+1:26-33=0c88
+1:33-38=1488
+1:38-50=0080
+2:13-28=0008
+== links ==
+== state ==
+cursor=3,3
+cursor_shape=0
+kitty_flags=0
+title=

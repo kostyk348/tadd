@@ -23,6 +23,15 @@ pub mod attrs {
     pub const WIDE: u16 = 1 << 8;
     /// Continuation (right) cell of a double-width character.
     pub const WIDE_CONT: u16 = 1 << 9;
+    /// Underline style bits (only meaningful when `UNDERLINE` is set):
+    /// 0 = single, 1 = double, 2 = curly, 3 = dotted, 4 = dashed (SGR 4:x).
+    pub const UNDERLINE_STYLE_MASK: u16 = 0x7 << 10;
+    pub fn underline_style(attrs: u16) -> u8 {
+        ((attrs & UNDERLINE_STYLE_MASK) >> 10) as u8
+    }
+    pub fn with_underline_style(attrs: u16, style: u8) -> u16 {
+        (attrs & !UNDERLINE_STYLE_MASK) | (((style as u16) & 0x7) << 10)
+    }
 }
 
 use attrs::*;
@@ -115,6 +124,8 @@ pub struct Screen {
     pen_attrs: u16,
     wrap_pending: bool,
     autowrap: bool,
+    /// ANSI mode 4 (IRM): characters insert instead of overwriting.
+    insert_mode: bool,
     app_cursor_keys: bool,
     bracketed_paste: bool,
     mouse_mode: u16,
@@ -138,6 +149,16 @@ pub struct Screen {
     last_osc133: Option<String>,
     osc133_events: Vec<Osc133>,
     sync_output: bool,
+    cursor_shape: u8,
+    kitty_flags: u16,
+    /// Kitty keyboard protocol flag stack (`CSI > flags u` / `CSI < N u`).
+    kitty_stack: Vec<u16>,
+    /// OSC 8 hyperlink URI table (0-based; stored id in `link_grid` is index+1).
+    link_uris: Vec<String>,
+    /// Per-cell hyperlink id (0 = none) parallel to `grid`.
+    link_grid: Vec<u32>,
+    /// Currently open OSC 8 hyperlink id (0 = none).
+    cur_link: u32,
 }
 
 impl Screen {
@@ -163,6 +184,7 @@ impl Screen {
             pen_attrs: 0,
             wrap_pending: false,
             autowrap: true,
+            insert_mode: false,
             app_cursor_keys: false,
             bracketed_paste: false,
             mouse_mode: 0,
@@ -185,6 +207,12 @@ impl Screen {
             last_osc133: None,
             osc133_events: Vec::new(),
             sync_output: false,
+            cursor_shape: 0,
+            kitty_flags: 0,
+            kitty_stack: Vec::new(),
+            link_uris: Vec::new(),
+            link_grid: vec![0; cols * rows],
+            cur_link: 0,
         }
     }
 
@@ -461,13 +489,58 @@ impl Screen {
         match code {
             "0" | "1" | "2" => self.title = rest.to_string(),
             "7" => self.cwd = Some(parse_osc7(rest)),
-            "8" | "52" => {} // hyperlinks / clipboard: ignored for safety
+            "8" => self.apply_osc8(rest),
+            "52" => {} // clipboard: ignored for safety
             "133" => {
                 self.last_osc133 = Some(rest.to_string());
                 self.push_osc133(rest);
             }
             _ => {}
         }
+    }
+
+    /// OSC 8: `params;URI`. An empty URI closes the current hyperlink.
+    fn apply_osc8(&mut self, rest: &str) {
+        let (params, uri) = match rest.split_once(';') {
+            Some((a, b)) => (a, b),
+            None => return,
+        };
+        let _ = params; // id=... etc. are accepted but not acted on
+        if uri.is_empty() {
+            self.cur_link = 0;
+            return;
+        }
+        if self.link_uris.len() >= 4096 {
+            // Drop the table and all existing links rather than grow forever.
+            self.link_uris.clear();
+            for slot in self.link_grid.iter_mut() {
+                *slot = 0;
+            }
+        }
+        let id = match self.link_uris.iter().position(|u| u == uri) {
+            Some(i) => (i + 1) as u32,
+            None => {
+                if self.link_uris.len() >= u32::MAX as usize - 1 {
+                    self.cur_link = 0;
+                    return;
+                }
+                self.link_uris.push(uri.to_string());
+                self.link_uris.len() as u32
+            }
+        };
+        self.cur_link = id;
+    }
+
+    /// URI of the OSC 8 hyperlink covering `(row, col)`, if any.
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<&str> {
+        if row >= self.rows || col >= self.cols {
+            return None;
+        }
+        let id = self.link_grid[row * self.cols + col];
+        if id == 0 {
+            return None;
+        }
+        self.link_uris.get((id - 1) as usize).map(|s| s.as_str())
     }
 
     /// Record one OSC 133 marker. Unknown kinds are ignored; the screen is
@@ -591,7 +664,9 @@ impl Screen {
             return;
         }
         self.break_wide_at(row, col);
-        self.grid[row * self.cols + col] = Cell::blank();
+        let idx = row * self.cols + col;
+        self.grid[idx] = Cell::blank();
+        self.link_grid[idx] = 0;
     }
 
     /// If `(row, col)` is half of a wide character, blank the other half.
@@ -603,8 +678,10 @@ impl Screen {
         let attrs = self.grid[idx].attrs;
         if attrs & WIDE != 0 && col + 1 < self.cols {
             self.grid[idx + 1] = Cell::blank();
+            self.link_grid[idx + 1] = 0;
         } else if attrs & WIDE_CONT != 0 && col > 0 {
             self.grid[idx - 1] = Cell::blank();
+            self.link_grid[idx - 1] = 0;
         }
     }
 
@@ -624,6 +701,9 @@ impl Screen {
             return;
         }
         let width = if w >= 2 && self.cols >= 2 { 2 } else { 1 };
+        if self.insert_mode {
+            self.insert_chars(width);
+        }
 
         if self.cursor_col + width > self.cols {
             if self.autowrap {
@@ -656,6 +736,8 @@ impl Screen {
                 bg: self.pen_bg,
                 attrs: self.pen_attrs | WIDE_CONT,
             };
+            self.link_grid[row * self.cols + col] = self.cur_link;
+            self.link_grid[row * self.cols + col + 1] = self.cur_link;
         } else {
             self.grid[row * self.cols + col] = Cell {
                 ch: c,
@@ -663,6 +745,7 @@ impl Screen {
                 bg: self.pen_bg,
                 attrs: self.pen_attrs,
             };
+            self.link_grid[row * self.cols + col] = self.cur_link;
         }
 
         let new_col = col + width;
@@ -701,10 +784,12 @@ impl Screen {
                 let dst = r * self.cols;
                 for c in 0..self.cols {
                     self.grid[dst + c] = self.grid[src + c];
+                    self.link_grid[dst + c] = self.link_grid[src + c];
                 }
             }
             for c in 0..self.cols {
                 self.grid[bottom * self.cols + c] = Cell::blank();
+                self.link_grid[bottom * self.cols + c] = 0;
             }
         }
     }
@@ -726,10 +811,12 @@ impl Screen {
                 let dst = r * self.cols;
                 for c in 0..self.cols {
                     self.grid[dst + c] = self.grid[src + c];
+                    self.link_grid[dst + c] = self.link_grid[src + c];
                 }
             }
             for c in 0..self.cols {
                 self.grid[top * self.cols + c] = Cell::blank();
+                self.link_grid[top * self.cols + c] = 0;
             }
         }
     }
@@ -772,6 +859,7 @@ impl Screen {
                 pen_attrs: self.pen_attrs,
             });
             self.grid = vec![Cell::blank(); self.cols * self.rows];
+            self.link_grid = vec![0; self.cols * self.rows];
             self.alt = true;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
@@ -789,6 +877,8 @@ impl Screen {
             } else {
                 self.grid = vec![Cell::blank(); self.cols * self.rows];
             }
+            self.link_grid = vec![0; self.cols * self.rows];
+            self.cur_link = 0;
             self.alt = false;
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
@@ -824,8 +914,18 @@ impl Screen {
         };
 
         if !inter.is_empty() {
-            // e.g. `CSI ! p` (DECSTR soft reset) is not implemented in v0;
-            // DECRQM and other private requests are ignored.
+            // DECSCUSR: CSI Ps SP q
+            if inter == b" " && final_b == b'q' {
+                let v = p(0);
+                self.cursor_shape = if v <= 6 { v as u8 } else { 0 };
+                return;
+            }
+            // DECSTR (soft reset): CSI ! p
+            if inter == b"!" && final_b == b'p' {
+                self.soft_reset();
+                return;
+            }
+            // e.g. DECRQM and other private requests are ignored.
             return;
         }
 
@@ -833,10 +933,50 @@ impl Screen {
             b'>' => {
                 if final_b == b'c' {
                     self.responses.extend_from_slice(b"\x1b[>0;276;0c");
+                } else if final_b == b'u' {
+                    // Kitty keyboard protocol: push flags and set them.
+                    let flags = p(0).min(u16::MAX as u32) as u16;
+                    if self.kitty_stack.len() < 64 {
+                        self.kitty_stack.push(self.kitty_flags);
+                    }
+                    self.kitty_flags = flags;
                 }
                 return;
             }
-            b'=' | b'<' => return,
+            b'<' => {
+                if final_b == b'u' {
+                    // Kitty keyboard protocol: pop N entries (default 1).
+                    let n = p(0).max(1) as usize;
+                    for _ in 0..n {
+                        match self.kitty_stack.pop() {
+                            Some(f) => self.kitty_flags = f,
+                            None => {
+                                self.kitty_flags = 0;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            b'=' => {
+                if final_b == b'u' {
+                    // Kitty keyboard protocol: CSI = flags ; mode u
+                    // mode 1 = set, 2 = add (OR), 3 = remove (AND NOT); default 1.
+                    let flags = p(0).min(u16::MAX as u32) as u16;
+                    let mode = match groups.get(1).and_then(|g| g.first()).copied() {
+                        Some(m) if m != 0 => m,
+                        _ => 1,
+                    };
+                    match mode {
+                        1 => self.kitty_flags = flags,
+                        2 => self.kitty_flags |= flags,
+                        3 => self.kitty_flags &= !flags,
+                        _ => {}
+                    }
+                }
+                return;
+            }
             b'?' => {
                 match final_b {
                     b'h' => {
@@ -855,6 +995,11 @@ impl Screen {
                     }
                     b'J' => self.erase_display(p(0)),
                     b'K' => self.erase_line(p(0)),
+                    b'u' => {
+                        // Kitty keyboard protocol query.
+                        let s = format!("\x1b[?{}u", self.kitty_flags);
+                        self.responses.extend_from_slice(s.as_bytes());
+                    }
                     _ => {}
                 }
                 return;
@@ -994,12 +1139,42 @@ impl Screen {
                     .extend_from_slice(b"\x1b[?62;1;6;2;18c");
             }
             b'h' => {
-                // ANSI modes: not tracked in v0.
+                for g in groups {
+                    if g.first().copied() == Some(4) {
+                        self.insert_mode = true;
+                    }
+                }
             }
-            b'l' => {}
+            b'l' => {
+                for g in groups {
+                    if g.first().copied() == Some(4) {
+                        self.insert_mode = false;
+                    }
+                }
+            }
             // t (window ops), q (cursor style), g (TBC), p, etc: ignored.
             _ => {}
         }
+    }
+
+    /// DECSTR (soft reset): reset transient modes, cursor shape, kitty flags.
+    fn soft_reset(&mut self) {
+        self.cursor_visible = true;
+        self.cursor_shape = 0;
+        self.kitty_flags = 0;
+        self.kitty_stack.clear();
+        self.cur_link = 0;
+        self.autowrap = true;
+        self.insert_mode = false;
+        self.app_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.mouse_mode = 0;
+        self.sync_output = false;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.saved_cursor = None;
+        self.pen_reset();
+        self.wrap_pending = false;
     }
 
     fn apply_dec_mode(&mut self, mode: u32, on: bool) {
@@ -1034,30 +1209,34 @@ impl Screen {
                 }
                 for r in row + 1..self.rows {
                     for c in 0..self.cols {
-                        self.grid[r * self.cols + c] = Cell::blank();
+                        let idx = r * self.cols + c;
+                        self.grid[idx] = Cell::blank();
+                        self.link_grid[idx] = 0;
                     }
                 }
             }
             1 => {
                 for r in 0..row {
                     for c in 0..self.cols {
-                        self.grid[r * self.cols + c] = Cell::blank();
+                        let idx = r * self.cols + c;
+                        self.grid[idx] = Cell::blank();
+                        self.link_grid[idx] = 0;
                     }
                 }
                 for c in 0..=col.min(self.cols - 1) {
                     self.blank_cell(row, c);
                 }
             }
-            2 => {
+            2 | 3 => {
                 for c in self.grid.iter_mut() {
                     *c = Cell::blank();
                 }
-            }
-            3 => {
-                for c in self.grid.iter_mut() {
-                    *c = Cell::blank();
+                for l in self.link_grid.iter_mut() {
+                    *l = 0;
                 }
-                self.scrollback.clear();
+                if mode == 3 {
+                    self.scrollback.clear();
+                }
             }
             _ => {}
         }
@@ -1097,10 +1276,15 @@ impl Screen {
         }
         self.break_wide_at(row, col);
         for c in (col + n..self.cols).rev() {
-            self.grid[row * self.cols + c] = self.grid[row * self.cols + c - n];
+            let dst = row * self.cols + c;
+            let src = dst - n;
+            self.grid[dst] = self.grid[src];
+            self.link_grid[dst] = self.link_grid[src];
         }
         for c in col..col + n {
-            self.grid[row * self.cols + c] = Cell::blank();
+            let idx = row * self.cols + c;
+            self.grid[idx] = Cell::blank();
+            self.link_grid[idx] = 0;
         }
         self.wrap_pending = false;
     }
@@ -1114,10 +1298,15 @@ impl Screen {
         }
         self.break_wide_at(row, col);
         for c in col..self.cols - n {
-            self.grid[row * self.cols + c] = self.grid[row * self.cols + c + n];
+            let dst = row * self.cols + c;
+            let src = dst + n;
+            self.grid[dst] = self.grid[src];
+            self.link_grid[dst] = self.link_grid[src];
         }
         for c in self.cols - n..self.cols {
-            self.grid[row * self.cols + c] = Cell::blank();
+            let idx = row * self.cols + c;
+            self.grid[idx] = Cell::blank();
+            self.link_grid[idx] = 0;
         }
         self.wrap_pending = false;
     }
@@ -1136,11 +1325,14 @@ impl Screen {
             let dst = r * self.cols;
             for c in 0..self.cols {
                 self.grid[dst + c] = self.grid[src + c];
+                self.link_grid[dst + c] = self.link_grid[src + c];
             }
         }
         for r in row..row + n {
             for c in 0..self.cols {
-                self.grid[r * self.cols + c] = Cell::blank();
+                let idx = r * self.cols + c;
+                self.grid[idx] = Cell::blank();
+                self.link_grid[idx] = 0;
             }
         }
         self.cursor_col = 0;
@@ -1161,11 +1353,14 @@ impl Screen {
             let dst = r * self.cols;
             for c in 0..self.cols {
                 self.grid[dst + c] = self.grid[src + c];
+                self.link_grid[dst + c] = self.link_grid[src + c];
             }
         }
         for r in self.scroll_bottom - n + 1..=self.scroll_bottom {
             for c in 0..self.cols {
-                self.grid[r * self.cols + c] = Cell::blank();
+                let idx = r * self.cols + c;
+                self.grid[idx] = Cell::blank();
+                self.link_grid[idx] = 0;
             }
         }
         self.cursor_col = 0;
@@ -1191,7 +1386,22 @@ impl Screen {
                 1 => self.pen_attrs |= BOLD,
                 2 => self.pen_attrs |= DIM,
                 3 => self.pen_attrs |= ITALIC,
-                4 => self.pen_attrs |= UNDERLINE,
+                4 => {
+                    if g.len() >= 2 {
+                        let style = g[1];
+                        if style == 0 {
+                            self.pen_attrs &= !UNDERLINE;
+                            self.pen_attrs = with_underline_style(self.pen_attrs, 0);
+                        } else if style <= 5 {
+                            self.pen_attrs |= UNDERLINE;
+                            self.pen_attrs =
+                                with_underline_style(self.pen_attrs, style as u8);
+                        }
+                    } else {
+                        self.pen_attrs |= UNDERLINE;
+                        self.pen_attrs = with_underline_style(self.pen_attrs, 0);
+                    }
+                }
                 5 => self.pen_attrs |= BLINK,
                 7 => self.pen_attrs |= REVERSE,
                 8 => self.pen_attrs |= HIDDEN,
@@ -1199,7 +1409,10 @@ impl Screen {
                 21 => self.pen_attrs &= !BOLD,
                 22 => self.pen_attrs &= !(BOLD | DIM),
                 23 => self.pen_attrs &= !ITALIC,
-                24 => self.pen_attrs &= !UNDERLINE,
+                24 => {
+                    self.pen_attrs &= !UNDERLINE;
+                    self.pen_attrs = with_underline_style(self.pen_attrs, 0);
+                }
                 25 => self.pen_attrs &= !BLINK,
                 27 => self.pen_attrs &= !REVERSE,
                 28 => self.pen_attrs &= !HIDDEN,
@@ -1243,14 +1456,17 @@ impl Screen {
             return;
         }
         let mut new_grid = vec![Cell::blank(); cols * rows];
+        let mut new_links = vec![0u32; cols * rows];
         let copy_rows = rows.min(self.rows);
         let copy_cols = cols.min(self.cols);
         for r in 0..copy_rows {
             for c in 0..copy_cols {
                 new_grid[r * cols + c] = self.grid[r * self.cols + c];
+                new_links[r * cols + c] = self.link_grid[r * self.cols + c];
             }
         }
         self.grid = new_grid;
+        self.link_grid = new_links;
         self.cols = cols;
         self.rows = rows;
         self.cursor_row = self.cursor_row.min(rows - 1);
@@ -1273,6 +1489,13 @@ impl Screen {
     /// Current screen cells, row-major, `cols() * rows()` entries.
     pub fn cells(&self) -> &[Cell] {
         &self.grid
+    }
+    /// Cell at `(row, col)`; out-of-range coordinates return a blank cell.
+    pub fn cell_at(&self, row: usize, col: usize) -> Cell {
+        if row >= self.rows || col >= self.cols {
+            return Cell::blank();
+        }
+        self.grid[row * self.cols + col]
     }
     pub fn alt_screen(&self) -> bool {
         self.alt
@@ -1308,6 +1531,16 @@ impl Screen {
     pub fn take_osc133(&mut self) -> Vec<Osc133> {
         std::mem::take(&mut self.osc133_events)
     }
+    /// DECSCUSR cursor shape (0 block, 1 block, 2 steady block, 3 underline, 4 steady underline, 5 bar, 6 steady bar).
+    pub fn cursor_shape(&self) -> u8 {
+        self.cursor_shape
+    }
+
+    /// Kitty keyboard protocol flags (last CSI > flags u / CSI = flags ; mode u).
+    pub fn kitty_flags(&self) -> u16 {
+        self.kitty_flags
+    }
+
     /// DECSET 2026 (synchronized output) state.
     pub fn synchronized_output(&self) -> bool {
         self.sync_output
@@ -1380,6 +1613,12 @@ impl Screen {
     /// state reset. Title and OSC 7/133 metadata are preserved.
     pub fn reset(&mut self) {
         self.grid = vec![Cell::blank(); self.cols * self.rows];
+        self.link_grid = vec![0; self.cols * self.rows];
+        self.link_uris.clear();
+        self.cur_link = 0;
+        self.kitty_stack.clear();
+        self.kitty_flags = 0;
+        self.cursor_shape = 0;
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.cursor_visible = true;
@@ -1393,6 +1632,7 @@ impl Screen {
         self.pen_attrs = 0;
         self.wrap_pending = false;
         self.autowrap = true;
+        self.insert_mode = false;
         self.app_cursor_keys = false;
         self.bracketed_paste = false;
         self.mouse_mode = 0;

@@ -1,0 +1,5 @@
+# size 60x5
+[4:1msingle[4:2m double[4:3m curly[4:4m dotted[4:5m dashed[0m
+[1;31;4:3mbold-red-curly[22;39m plain-again[9m strike[4:5;9m both[24m strike-only[29m none
+[4:0mfour-zero-off[4mplain-underline[4:0moff-again[38;5;33mblue[48;2;10;20;30mrgb-bg[0m tail
+end

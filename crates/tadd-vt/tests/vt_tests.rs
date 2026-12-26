@@ -936,3 +936,305 @@ fn fuzz_large_params_no_panic() {
     assert!(c < s.cols());
     assert_eq!(s.cells().len(), 8 * 4);
 }
+
+// ---------------------------------------------------------------------------
+// S4: underline styles, strike, DECSCUSR, kitty keyboard, OSC 8
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sgr_underline_styles() {
+    let mut s = Screen::new(20, 1);
+    feed(
+        &mut s,
+        "\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE\x1b[4mF",
+    );
+    let cells = s.cells();
+    let styles = [1u8, 2, 3, 4, 5, 0];
+    for (i, want) in styles.iter().enumerate() {
+        let a = cells[i].attrs;
+        assert_eq!(a & UNDERLINE, UNDERLINE, "cell {i} missing UNDERLINE");
+        assert_eq!(underline_style(a), *want, "cell {i} style");
+        assert!(a & !(UNDERLINE | UNDERLINE_STYLE_MASK) == 0);
+    }
+    // 4:0 turns underline off, as does 24 (clearing both bit and style).
+    feed(&mut s, "\x1b[4:3mG\x1b[4:0mH\x1b[4:5mI\x1b[24mJ");
+    let cells = s.cells();
+    assert_eq!(cells[6].attrs & UNDERLINE, UNDERLINE);
+    assert_eq!(underline_style(cells[6].attrs), 3);
+    assert_eq!(cells[7].attrs & UNDERLINE, 0);
+    assert_eq!(underline_style(cells[7].attrs), 0);
+    assert_eq!(cells[8].attrs & UNDERLINE, UNDERLINE);
+    assert_eq!(underline_style(cells[8].attrs), 5);
+    assert_eq!(cells[9].attrs, 0);
+    assert_eq!(with_underline_style(0, 2) & UNDERLINE_STYLE_MASK, 2 << 10);
+    assert_eq!(underline_style(with_underline_style(0xffff, 7)), 7);
+}
+
+#[test]
+fn sgr_strike_on_off_separately_from_underline() {
+    let mut s = Screen::new(20, 1);
+    feed(&mut s, "\x1b[9mA\x1b[4:3;9mB\x1b[29mC\x1b[24mD");
+    let cells = s.cells();
+    assert_eq!(cells[0].attrs & STRIKETHROUGH, STRIKETHROUGH);
+    assert_eq!(cells[0].attrs & UNDERLINE, 0);
+    assert_eq!(cells[1].attrs & STRIKETHROUGH, STRIKETHROUGH);
+    assert_eq!(underline_style(cells[1].attrs), 3);
+    assert_eq!(cells[2].attrs & STRIKETHROUGH, 0);
+    assert_eq!(cells[2].attrs & UNDERLINE, UNDERLINE);
+    assert!(cells[3].attrs == 0);
+}
+
+#[test]
+fn decscusr_cursor_shapes_and_resets() {
+    let mut s = Screen::new(10, 2);
+    assert_eq!(s.cursor_shape(), 0);
+    feed(&mut s, "\x1b[2 q");
+    assert_eq!(s.cursor_shape(), 2);
+    feed(&mut s, "\x1b[3 q");
+    assert_eq!(s.cursor_shape(), 3);
+    feed(&mut s, "\x1b[6 q");
+    assert_eq!(s.cursor_shape(), 6);
+    feed(&mut s, "\x1b[ q");
+    assert_eq!(s.cursor_shape(), 0);
+    feed(&mut s, "\x1b[5 q");
+    assert_eq!(s.cursor_shape(), 5);
+    feed(&mut s, "\x1b[9 q");
+    assert_eq!(s.cursor_shape(), 0, "out-of-range falls back to default");
+    // `CSI 2 q` without the space is not DECSCUSR.
+    feed(&mut s, "\x1b[2 q\x1b[2q");
+    assert_eq!(s.cursor_shape(), 2);
+    // RIS resets.
+    feed(&mut s, "\x1bc");
+    assert_eq!(s.cursor_shape(), 0);
+    // DECSTR resets.
+    feed(&mut s, "\x1b[4 q");
+    assert_eq!(s.cursor_shape(), 4);
+    feed(&mut s, "\x1b[!p");
+    assert_eq!(s.cursor_shape(), 0);
+    // Split across feeds.
+    feed(&mut s, "\x1b[3");
+    feed(&mut s, " q");
+    assert_eq!(s.cursor_shape(), 3);
+}
+
+#[test]
+fn kitty_keyboard_push_pop_set_query() {
+    let mut s = Screen::new(10, 2);
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[>1u");
+    assert_eq!(s.kitty_flags(), 1);
+    feed(&mut s, "\x1b[>3u");
+    assert_eq!(s.kitty_flags(), 3);
+    feed(&mut s, "\x1b[<u");
+    assert_eq!(s.kitty_flags(), 1);
+    feed(&mut s, "\x1b[<1u");
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[<1u");
+    assert_eq!(s.kitty_flags(), 0, "pop on empty stack leaves flags at 0");
+    // set (mode 1 default), add (2), remove (3)
+    feed(&mut s, "\x1b[=5u");
+    assert_eq!(s.kitty_flags(), 5);
+    feed(&mut s, "\x1b[=8;2u");
+    assert_eq!(s.kitty_flags(), 13);
+    feed(&mut s, "\x1b[=4;3u");
+    assert_eq!(s.kitty_flags(), 9);
+    feed(&mut s, "\x1b[=2;1u");
+    assert_eq!(s.kitty_flags(), 2);
+    // query -> CSI ? flags u
+    let _ = s.take_responses();
+    feed(&mut s, "\x1b[?u");
+    assert_eq!(s.take_responses(), b"\x1b[?2u".to_vec());
+    // split across feeds
+    feed(&mut s, "\x1b[>");
+    feed(&mut s, "7");
+    feed(&mut s, "u");
+    assert_eq!(s.kitty_flags(), 7);
+    feed(&mut s, "\x1b[?u");
+    assert_eq!(s.take_responses(), b"\x1b[?7u".to_vec());
+    // pop N: stack was [2] from the push above, >0 pushes another 0
+    feed(&mut s, "\x1b[=0u\x1b[>0u");
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[<1u");
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[<1u");
+    assert_eq!(s.kitty_flags(), 2, "second pop restores the earlier value");
+    // RIS resets flags and stack.
+    feed(&mut s, "\x1b[>4u\x1bc");
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[<u");
+    assert_eq!(s.kitty_flags(), 0);
+    // push 0 is a real push; pop restores prior value
+    feed(&mut s, "\x1b[>6u\x1b[>0u");
+    assert_eq!(s.kitty_flags(), 0);
+    feed(&mut s, "\x1b[<u");
+    assert_eq!(s.kitty_flags(), 6);
+}
+
+#[test]
+fn osc8_hyperlinks_attach_to_cells_and_close() {
+    let mut s = Screen::new(40, 3);
+    feed(
+        &mut s,
+        "\x1b]8;id=42;https://example.com/a\x07click\x1b]8;;\x07 plain",
+    );
+    for c in 0..5 {
+        assert_eq!(s.hyperlink_at(0, c), Some("https://example.com/a"));
+    }
+    assert_eq!(s.hyperlink_at(0, 5), None);
+    assert_eq!(s.hyperlink_at(0, 6), None);
+    assert_eq!(s.hyperlink_at(1, 0), None);
+    assert_eq!(s.hyperlink_at(99, 0), None);
+    // ST terminator and different URI
+    feed(&mut s, "\x1b]8;;https://two.test/\x1b\\XY\x1b]8;;\x07");
+    assert_eq!(s.hyperlink_at(0, 11), Some("https://two.test/"));
+    assert_eq!(s.hyperlink_at(0, 12), Some("https://two.test/"));
+    assert_eq!(s.hyperlink_at(0, 13), None);
+    // Split across feeds.
+    feed(&mut s, "\x1b]8;;http://split");
+    feed(&mut s, ".test\x07Z\x1b]8;");
+    feed(&mut s, ";\x07Q");
+    assert_eq!(s.hyperlink_at(0, 13), Some("http://split.test"));
+    assert_eq!(s.hyperlink_at(0, 14), None);
+    // OSC 52 is ignored (no clipboard access, no response).
+    let _ = s.take_responses();
+    feed(&mut s, "\x1b]52;c;YWJj\x07");
+    assert!(s.take_responses().is_empty());
+    assert_eq!(s.cell_at(0, 14).ch, 'Q');
+}
+
+#[test]
+fn osc8_links_move_with_text_and_clear_on_erase() {
+    let mut s = Screen::new(10, 2);
+    feed(&mut s, "AB\r\n");
+    feed(&mut s, "\x1b]8;;https://x.test\x07CD\x1b]8;;\x07");
+    assert_eq!(s.hyperlink_at(1, 0), Some("https://x.test"));
+    // newline on the last row scrolls: the link travels with the text
+    feed(&mut s, "\r\n");
+    assert_eq!(s.hyperlink_at(0, 0), Some("https://x.test"));
+    assert_eq!(s.hyperlink_at(0, 1), Some("https://x.test"));
+    assert_eq!(s.hyperlink_at(1, 0), None);
+    // erase display clears links
+    feed(&mut s, "\x1b[2J");
+    assert_eq!(s.hyperlink_at(0, 0), None);
+    // writing over a cell without an open link clears its link
+    feed(&mut s, "\x1b[1;1H\x1b]8;;https://y.test\x07ZZ\x1b]8;;\x07\x1b[1;2Hq");
+    assert_eq!(s.hyperlink_at(0, 0), Some("https://y.test"));
+    assert_eq!(s.hyperlink_at(0, 1), None);
+    // RIS clears links
+    feed(&mut s, "\x1bc");
+    assert_eq!(s.hyperlink_at(0, 0), None);
+}
+
+// ---------------------------------------------------------------------------
+// S4: replay corpus (crates/tadd-vt/tests/corpus/*.vt + *.expected)
+// ---------------------------------------------------------------------------
+
+fn corpus_dump(s: &Screen) -> String {
+    let mut out = String::new();
+    out.push_str("== text ==\n");
+    out.push_str(&s.text());
+    out.push_str("\n== attrs ==\n");
+    for r in 0..s.rows() {
+        let mut run: Option<(u16, usize)> = None;
+        for c in 0..=s.cols() {
+            let a = if c < s.cols() { s.cell_at(r, c).attrs } else { 0xdead };
+            match run {
+                None => {
+                    if c < s.cols() && a != 0 {
+                        run = Some((a, c));
+                    }
+                }
+                Some((ra, start)) => {
+                    if a != ra {
+                        if ra != 0 {
+                            out.push_str(&format!("{r}:{start}-{c}={ra:04x}\n"));
+                        }
+                        run = if c < s.cols() && a != 0 { Some((a, c)) } else { None };
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("== links ==\n");
+    for r in 0..s.rows() {
+        let mut c = 0;
+        while c < s.cols() {
+            if let Some(uri) = s.hyperlink_at(r, c) {
+                let start = c;
+                while c < s.cols() && s.hyperlink_at(r, c) == Some(uri) {
+                    c += 1;
+                }
+                out.push_str(&format!("{r}:{start}-{c}={uri}\n"));
+            } else {
+                c += 1;
+            }
+        }
+    }
+    let (cr, cc) = s.cursor();
+    out.push_str(&format!(
+        "== state ==\ncursor={cr},{cc}\ncursor_shape={}\nkitty_flags={}\ntitle={}\n",
+        s.cursor_shape(),
+        s.kitty_flags(),
+        s.title()
+    ));
+    out
+}
+
+#[test]
+fn replay_corpus_matches_expected_and_byte_splits() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("corpus");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .expect("corpus dir")
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.ends_with(".vt") {
+                Some(n)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "no .vt files in {}", dir.display());
+    let bless = std::env::var("TADD_BLESS").as_deref() == Ok("1");
+    for name in &names {
+        let raw = std::fs::read(dir.join(name)).unwrap();
+        // Optional header line `# size WxH` (default 80x24).
+        let (cols, rows, body): (usize, usize, &[u8]) = if raw.starts_with(b"# size ")
+            && !raw.starts_with(b"# size 80x24")
+        {
+            let nl = raw.iter().position(|&b| b == b'\n').unwrap();
+            let hdr = std::str::from_utf8(&raw[..nl]).unwrap();
+            let dims = hdr.trim_start_matches("# size ").trim();
+            let (w, h) = dims.split_once('x').expect("WxH");
+            (
+                w.parse().unwrap(),
+                h.parse().unwrap(),
+                &raw[nl + 1 + usize::from(raw.get(nl + 1) == Some(&b'\n'))..],
+            )
+        } else {
+            (80, 24, &raw[..])
+        };
+        let mut s = Screen::new(cols, rows);
+        s.feed(body);
+        let whole = corpus_dump(&s);
+        // The same bytes fed one at a time must produce the same screen.
+        let mut split = Screen::new(cols, rows);
+        for &b in body {
+            split.feed(&[b]);
+        }
+        let split_dump = corpus_dump(&split);
+        assert_eq!(whole, split_dump, "byte-split mismatch in {name}");
+        let exp_path = dir.join(name.replace(".vt", ".expected"));
+        if bless {
+            std::fs::write(&exp_path, &whole).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&exp_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", exp_path.display()));
+        assert_eq!(whole, expected, "replay mismatch in {name}");
+    }
+}

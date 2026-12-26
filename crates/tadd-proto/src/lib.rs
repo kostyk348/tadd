@@ -154,6 +154,12 @@ pub struct Frame {
     pub alt: bool,
     pub app_cursor_keys: bool,
     pub bracketed_paste: bool,
+    /// DECSCUSR cursor shape (0/1 block, 2 steady block, 3 underline, 4 steady underline, 5 bar, 6 steady bar).
+    #[serde(default)]
+    pub cursor_shape: u8,
+    /// Kitty keyboard protocol flags (0 = off).
+    #[serde(default)]
+    pub kitty_flags: u16,
     pub seq: u64,
     pub scrollback_len: u32,
     /// rows*cols cells, row-major
@@ -179,6 +185,8 @@ impl Frame {
             alt: s.alt_screen(),
             app_cursor_keys: s.app_cursor_keys(),
             bracketed_paste: s.bracketed_paste(),
+            cursor_shape: s.cursor_shape(),
+            kitty_flags: s.kitty_flags(),
             seq,
             scrollback_len: s.scrollback_len() as u32,
             cells: s.cells().iter().map(CellDto::from_cell).collect(),
