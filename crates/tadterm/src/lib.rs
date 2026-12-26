@@ -12,6 +12,7 @@
 //! * [`app`] — winit 0.30 + softbuffer 0.4 window
 
 pub mod app;
+pub mod blocks;
 pub mod canvas;
 pub mod client;
 pub mod copyview;

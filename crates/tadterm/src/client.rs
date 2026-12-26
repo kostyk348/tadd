@@ -12,10 +12,11 @@ use std::thread;
 
 use serde_json::Value;
 use tadd_proto::{
-    AttachParams, AttachResult, BookmarkAddParams, BookmarkRemoveParams, BroadcastSetParams,
-    CameraSetParams, ExitInfo, Frame, InputParams, PaneEvent, PaneGeometryParams, PaneMoveParams,
-    PaneNewParams, PaneRef, PaneUndeleteParams, Req, ResizeParams, Resp, SearchParams, SearchResult,
-    SessionRef, Snapshot, SnapshotParams, SplitParams, Stats, World,
+    AttachParams, AttachResult, BlockDetail, BlockGetParams, BlocksParams, BlocksResult,
+    BookmarkAddParams, BookmarkRemoveParams, BroadcastSetParams, CameraSetParams, ExitInfo, Frame,
+    InputParams, PaneEvent, PaneGeometryParams, PaneMoveParams, PaneNewParams, PaneRef,
+    PaneUndeleteParams, Req, ResizeParams, Resp, SearchParams, SearchResult, SessionRef, Snapshot,
+    SnapshotParams, SplitParams, Stats, World,
 };
 
 /// Messages delivered from the daemon reader thread to the UI thread.
@@ -125,6 +126,22 @@ impl ClientHandle {
         let params = PaneUndeleteParams { session: self.session.clone(), pane };
         let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
         self.oneshot("pane.undelete", v).map(|_| ())
+    }
+
+    /// S3: recent command blocks of the session, newest first.
+    pub fn blocks_list(&self, pane: Option<u32>, limit: Option<u32>) -> io::Result<BlocksResult> {
+        let params = BlocksParams { session: Some(self.session.clone()), pane, limit };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        let data = self.oneshot("blocks.list", v)?;
+        serde_json::from_value(data).map_err(|e| invalid(format!("bad BlocksResult: {e}")))
+    }
+
+    /// S3: one command block with its captured output text.
+    pub fn block_get(&self, id: &str) -> io::Result<BlockDetail> {
+        let params = BlockGetParams { session: Some(self.session.clone()), id: id.to_string() };
+        let v = serde_json::to_value(params).map_err(|e| invalid(format!("serialize: {e}")))?;
+        let data = self.oneshot("block.get", v)?;
+        serde_json::from_value(data).map_err(|e| invalid(format!("bad BlockDetail: {e}")))
     }
 
     fn send(&self, method: &str, params: Value) -> io::Result<u64> {
@@ -737,6 +754,99 @@ mod tests {
         assert_eq!(find(6)["session"], "s");
         assert!(find(6)["pane"].is_null());
         assert_eq!(find(7)["pane"], 4);
+        let _ = std::fs::remove_dir_all(sock.parent().unwrap());
+    }
+
+    #[test]
+    fn oneshot_blocks_list_and_block_get() {
+        use tadd_proto::{BlockDetail, BlockInfo, BlocksResult};
+        let sock = tmp_sock("blocks");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen: std::sync::Arc<Mutex<Vec<(String, Value)>>> = Default::default();
+        let seen_s = seen.clone();
+        let n_conns = 4;
+        let server = thread::spawn(move || {
+            for _ in 0..n_conns {
+                let (stream, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut w = stream;
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let req: Req = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req.id, 1, "one-shot uses id 1");
+                let (resp, rec) = if req.method == "block.get" && req.params["id"] == "nope" {
+                    (Resp::err(1, "no such block: nope"), (req.method.clone(), req.params.clone()))
+                } else {
+                    let info = BlockInfo {
+                        id: "p0-b1".into(),
+                        pane: 0,
+                        cmd: "echo HELLO-S3".into(),
+                        cwd: Some("/tmp".into()),
+                        exit_code: Some(0),
+                        started_ms: 1000,
+                        ended_ms: Some(1012),
+                        duration_ms: Some(12),
+                        running: false,
+                        output_lines: 1,
+                    };
+                    let data = match req.method.as_str() {
+                        "blocks.list" => serde_json::to_value(BlocksResult {
+                            blocks: vec![info.clone()],
+                            total: 2,
+                        })
+                        .unwrap(),
+                        "block.get" => serde_json::to_value(BlockDetail {
+                            info,
+                            output: "HELLO-S3\n".into(),
+                        })
+                        .unwrap(),
+                        other => panic!("unexpected method {other}"),
+                    };
+                    (Resp::ok(1, data), (req.method.clone(), req.params.clone()))
+                };
+                writeln!(w, "{}", serde_json::to_string(&resp).unwrap()).unwrap();
+                w.flush().unwrap();
+                seen_s.lock().unwrap().push(rec);
+            }
+        });
+        let (writer, _peer) = UnixStream::pair().unwrap();
+        let handle = ClientHandle {
+            writer: Mutex::new(writer),
+            next_id: AtomicU64::new(2),
+            socket: sock.clone(),
+            session: "s".into(),
+        };
+
+        let res = handle.blocks_list(Some(1), Some(200)).unwrap();
+        assert_eq!(res.total, 2);
+        assert_eq!(res.blocks.len(), 1);
+        assert_eq!(res.blocks[0].id, "p0-b1");
+        assert_eq!(res.blocks[0].cmd, "echo HELLO-S3");
+        assert_eq!(res.blocks[0].exit_code, Some(0));
+        let res2 = handle.blocks_list(None, None).unwrap();
+        assert_eq!(res2.total, 2);
+        let d = handle.block_get("p0-b1").unwrap();
+        assert_eq!(d.info.id, "p0-b1");
+        assert_eq!(d.info.pane, 0);
+        assert_eq!(d.info.duration_ms, Some(12));
+        assert_eq!(d.output, "HELLO-S3\n");
+        let err = handle.block_get("nope").unwrap_err();
+        assert_eq!(err.to_string(), "no such block: nope");
+        server.join().unwrap();
+
+        let seen = seen.lock().unwrap();
+        let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods, vec!["blocks.list", "blocks.list", "block.get", "block.get"]);
+        // session is always the handle's session; pane/limit pass through.
+        assert_eq!(seen[0].1["session"], "s");
+        assert_eq!(seen[0].1["pane"], 1);
+        assert_eq!(seen[0].1["limit"], 200);
+        assert_eq!(seen[1].1["session"], "s");
+        assert!(seen[1].1["pane"].is_null());
+        assert!(seen[1].1["limit"].is_null());
+        assert_eq!(seen[2].1["session"], "s");
+        assert_eq!(seen[2].1["id"], "p0-b1");
+        assert_eq!(seen[3].1["id"], "nope");
         let _ = std::fs::remove_dir_all(sock.parent().unwrap());
     }
 }

@@ -16,6 +16,10 @@ use winit::window::{Window, WindowId};
 
 use tadd_proto::{Bookmark, Camera, Frame, PaneInfo, SearchMatch, Stats, World};
 
+use crate::blocks::{
+    ai_prompt, first_nonempty_line, provider_cmd, run_ai, AiKind, AiOverlay, AiState, BlockCard,
+    BlocksOverlay, AI_TIMEOUT, BLOCKS_MAX_VISIBLE,
+};
 use crate::canvas::{render_canvas, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
 use crate::copyview::{cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, SearchOverlay};
@@ -33,6 +37,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(350);
 
 pub enum UserEvent {
     Client(ClientMsg),
+    /// S3: background AI provider finished (id = request id, stale ignored).
+    AiDone { id: u64, result: Result<String, String> },
 }
 
 /// Initial state passed to [`run_window`].
@@ -102,6 +108,14 @@ pub struct Model {
     status: Option<(String, Instant)>,
     /// S2: next bookmark to jump to on `B`.
     bookmark_idx: usize,
+    /// S3: command blocks journal overlay.
+    blocks: Option<BlocksOverlay>,
+    /// S3: read-only block card overlay.
+    card: Option<BlockCard>,
+    /// S3: AI explain/fix overlay.
+    ai: Option<AiOverlay>,
+    /// S3: next AI request id.
+    next_ai_id: u64,
 }
 
 impl Model {
@@ -201,6 +215,7 @@ pub struct App {
     theme: Theme,
     client: Option<ClientHandle>,
     win: Option<WindowState>,
+    proxy: EventLoopProxy<UserEvent>,
 }
 
 pub fn local_hhmm() -> String {
@@ -236,9 +251,10 @@ fn effective_panes(world: &World, preview: Option<PanePreview>) -> Vec<PaneInfo>
 impl App {
     pub fn new(start: StartState, proxy: EventLoopProxy<UserEvent>) -> App {
         if let Some(rx) = start.rx {
+            let p = proxy.clone();
             std::thread::spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    if proxy.send_event(UserEvent::Client(msg)).is_err() {
+                    if p.send_event(UserEvent::Client(msg)).is_err() {
                         break;
                     }
                 }
@@ -272,8 +288,12 @@ impl App {
             search: None,
             status: None,
             bookmark_idx: 0,
+            blocks: None,
+            card: None,
+            ai: None,
+            next_ai_id: 1,
         };
-        App { model, cache, theme: start.theme, client: start.client, win: None }
+        App { model, cache, theme: start.theme, client: start.client, win: None, proxy }
     }
 
     fn window_size(&self) -> (u32, u32) {
@@ -309,6 +329,9 @@ impl App {
                 preview: self.model.preview,
                 scroll: self.model.scroll.as_ref(),
                 search: self.model.search.as_ref(),
+                blocks: self.model.blocks.as_ref(),
+                card: self.model.card.as_ref(),
+                ai: self.model.ai.as_ref(),
                 status: self.model.status_text(),
             };
             render_canvas(&mut self.cache, &state, fw, fh)
@@ -630,8 +653,238 @@ impl App {
             PrefixCmd::BookmarkAdd => self.bookmark_add(),
             PrefixCmd::BookmarkNext => self.bookmark_next(),
             PrefixCmd::Undelete => self.undelete_last(),
+            PrefixCmd::Blocks => self.open_blocks(),
             PrefixCmd::Cancel => {}
         }
+    }
+
+    /// `prefix g`: fetch recent blocks (limit 200) and open the journal overlay.
+    fn open_blocks(&mut self) {
+        self.model.scroll = None;
+        self.model.search = None;
+        self.model.card = None;
+        self.model.ai = None;
+        let ov = match &self.client {
+            Some(c) => match c.blocks_list(None, Some(200)) {
+                Ok(res) => BlocksOverlay::from_result(res),
+                Err(e) => BlocksOverlay::with_error(format!("blocks.list: {e}")),
+            },
+            None => BlocksOverlay::with_error("daemon unavailable (no connection)"),
+        };
+        self.model.blocks = Some(ov);
+    }
+
+    fn close_s3_overlays(&mut self) {
+        self.model.ai = None;
+        self.model.card = None;
+        self.model.blocks = None;
+    }
+
+    /// Send one line + Enter to `pane` through the normal `input` RPC.
+    fn send_to_pane(&mut self, pane: u32, line: &str) -> bool {
+        let Some(c) = &self.client else {
+            self.model.set_status("no daemon connection");
+            return false;
+        };
+        let mut data = line.as_bytes().to_vec();
+        data.push(b'\r');
+        if let Err(e) = c.input(pane, &data) {
+            self.model.set_status(format!("input: {e}"));
+            return false;
+        }
+        true
+    }
+
+    /// `r` on the card: send the block's command + `\r` to its pane, close overlays.
+    fn rerun_card(&mut self) {
+        let Some(card) = self.model.card.as_ref() else { return };
+        let cmd = card.detail.info.cmd.trim().to_string();
+        let pane = card.detail.info.pane;
+        if cmd.is_empty() {
+            self.model.set_status("block has no command to rerun");
+            return;
+        }
+        if self.send_to_pane(pane, &cmd) {
+            self.close_s3_overlays();
+        }
+    }
+
+    /// `e`/`f` on the card: ask the external AI provider in a background thread.
+    fn start_ai(&mut self, kind: AiKind) {
+        let Some(card) = self.model.card.as_ref() else { return };
+        let info = card.detail.info.clone();
+        let output = card.detail.output.clone();
+        let id = self.model.next_ai_id;
+        self.model.next_ai_id += 1;
+        let Some(cmd) = provider_cmd() else {
+            self.model.ai = Some(AiOverlay::no_provider(id, kind, info));
+            return;
+        };
+        let prompt = ai_prompt(kind, &info, &output);
+        self.model.ai = Some(AiOverlay::new(id, kind, info));
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = run_ai(&cmd, &prompt, AI_TIMEOUT);
+            let _ = proxy.send_event(UserEvent::AiDone { id, result });
+        });
+    }
+
+    fn on_ai_done(&mut self, id: u64, result: Result<String, String>) {
+        let Some(ai) = self.model.ai.as_mut() else { return };
+        if ai.id != id {
+            return;
+        }
+        match result {
+            Ok(text) => {
+                if text.trim().is_empty() {
+                    ai.state =
+                        AiState::Error { message: "AI provider returned empty output".into() };
+                } else if ai.kind == AiKind::Fix && first_nonempty_line(&text).is_none() {
+                    ai.state = AiState::Error { message: "AI returned no command".into() };
+                } else {
+                    ai.offset = 0;
+                    ai.state = AiState::Done { text };
+                }
+            }
+            Err(e) => ai.state = AiState::Error { message: e },
+        }
+        if let Some(st) = &self.win {
+            st.window.request_redraw();
+        }
+    }
+
+    /// `Enter` in the blocks list: `block.get` -> read-only block card.
+    fn open_card(&mut self, id: &str) {
+        let res = match &self.client {
+            Some(c) => c.block_get(id),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "daemon unavailable (no connection)",
+            )),
+        };
+        match res {
+            Ok(d) => self.model.card = Some(BlockCard::new(d)),
+            Err(e) => {
+                if let Some(ov) = self.model.blocks.as_mut() {
+                    ov.set_error(format!("block.get {id}: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Keys while the blocks journal overlay is active.
+    fn blocks_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        if self.model.blocks.is_none() {
+            return false;
+        }
+        let mut open_id: Option<String> = None;
+        let mut close = false;
+        if let Some(ov) = self.model.blocks.as_mut() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Character(s) if s == "q" => close = true,
+                Key::Named(NamedKey::ArrowDown) => ov.move_selection(1),
+                Key::Named(NamedKey::ArrowUp) => ov.move_selection(-1),
+                Key::Named(NamedKey::PageDown) => ov.move_selection(BLOCKS_MAX_VISIBLE as i32),
+                Key::Named(NamedKey::PageUp) => ov.move_selection(-(BLOCKS_MAX_VISIBLE as i32)),
+                Key::Character(s) if s == "j" => ov.move_selection(1),
+                Key::Character(s) if s == "k" => ov.move_selection(-1),
+                Key::Character(s) if s == "g" => ov.to_top(),
+                Key::Character(s) if s == "G" => ov.to_bottom(),
+                Key::Named(NamedKey::Enter) => {
+                    open_id = ov.selected_block().map(|b| b.id.clone());
+                }
+                _ => {}
+            }
+        }
+        if close {
+            self.model.blocks = None;
+            return true;
+        }
+        if let Some(id) = open_id {
+            self.open_card(&id);
+        }
+        true
+    }
+
+    /// Keys while the block card is active.
+    fn card_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        if self.model.card.is_none() {
+            return false;
+        }
+        let mut action = 0u8;
+        let mut close = false;
+        if let Some(card) = self.model.card.as_mut() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::ArrowUp) => card.scroll(-1),
+                Key::Named(NamedKey::ArrowDown) => card.scroll(1),
+                Key::Named(NamedKey::PageUp) => card.page(-1),
+                Key::Named(NamedKey::PageDown) => card.page(1),
+                Key::Character(s) if s == "k" => card.scroll(-1),
+                Key::Character(s) if s == "j" => card.scroll(1),
+                Key::Character(s) if s == "g" => card.to_top(),
+                Key::Character(s) if s == "G" => card.to_bottom(),
+                Key::Character(s) if s == "r" => action = 1,
+                Key::Character(s) if s == "e" => action = 2,
+                Key::Character(s) if s == "f" => action = 3,
+                _ => {}
+            }
+        }
+        if close {
+            self.model.card = None;
+            return true;
+        }
+        match action {
+            1 => self.rerun_card(),
+            2 => self.start_ai(AiKind::Explain),
+            3 => self.start_ai(AiKind::Fix),
+            _ => {}
+        }
+        true
+    }
+
+    /// Keys while the AI answer/thinking overlay is active.
+    fn ai_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        if self.model.ai.is_none() {
+            return false;
+        }
+        let mut close = false;
+        let mut exec: Option<(u32, String)> = None;
+        {
+            let Some(ai) = self.model.ai.as_mut() else { return false };
+            let done = matches!(ai.state, AiState::Done { .. });
+            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+                close = true;
+            } else if done {
+                match &event.logical_key {
+                    Key::Named(NamedKey::ArrowUp) => ai.scroll(-1),
+                    Key::Named(NamedKey::ArrowDown) => ai.scroll(1),
+                    Key::Named(NamedKey::PageUp) => ai.page(-1),
+                    Key::Named(NamedKey::PageDown) => ai.page(1),
+                    Key::Character(s) if s == "k" => ai.scroll(-1),
+                    Key::Character(s) if s == "j" => ai.scroll(1),
+                    Key::Character(s) if s == "g" => ai.to_top(),
+                    Key::Character(s) if s == "G" => ai.to_bottom(),
+                    Key::Named(NamedKey::Enter) if ai.kind == AiKind::Fix => {
+                        if let Some(cmd) = ai.fix_command() {
+                            exec = Some((ai.block.pane, cmd));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((pane, cmd)) = exec {
+            if self.send_to_pane(pane, &cmd) {
+                self.close_s3_overlays();
+            }
+            return true;
+        }
+        if close {
+            self.model.ai = None;
+        }
+        true
     }
 
     /// Keys while the copy/scroll view is active (never reach the PTY).
@@ -760,6 +1013,28 @@ impl App {
             }
             _ => {}
         }
+        // S3 modal overlays: AI answer > block card > blocks journal.
+        if self.model.ai.is_some() {
+            self.ai_key(event);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        if self.model.card.is_some() {
+            self.card_key(event);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        if self.model.blocks.is_some() {
+            self.blocks_key(event);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
         // S2 modal modes: scroll/copy view and search overlay consume keys.
         if self.model.scroll.is_some() {
             self.scroll_key(&event.logical_key);
@@ -822,6 +1097,10 @@ impl App {
     fn on_mouse_press(&mut self, w: u32, h: u32) {
         if self.model.help {
             self.model.help = false;
+            return;
+        }
+        // S3 overlays are modal: clicks must not reach panes/canvas underneath.
+        if self.model.ai.is_some() || self.model.card.is_some() || self.model.blocks.is_some() {
             return;
         }
         let (cx, cy) = self.model.cursor;
@@ -1019,6 +1298,30 @@ impl App {
         if dy.abs() < f32::EPSILON {
             return;
         }
+        // S3 overlays consume the wheel: scroll AI/card, move blocks selection.
+        if let Some(ai) = self.model.ai.as_mut() {
+            if matches!(ai.state, AiState::Done { .. }) {
+                ai.scroll(-(dy * 3.0).round() as i32);
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+        }
+        if let Some(card) = self.model.card.as_mut() {
+            card.scroll(-(dy * 3.0).round() as i32);
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
+        if let Some(bl) = self.model.blocks.as_mut() {
+            bl.move_selection(-(dy.round() as i32));
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+            return;
+        }
         // S2: wheel scrolls the copy view / moves the search results selection.
         if let Some(ov) = self.model.search.as_mut() {
             if !ov.input && !ov.matches().is_empty() {
@@ -1111,6 +1414,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Client(msg) => self.on_msg(event_loop, msg),
+            UserEvent::AiDone { id, result } => self.on_ai_done(id, result),
         }
     }
 

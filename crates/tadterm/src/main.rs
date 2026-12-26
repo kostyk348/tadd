@@ -225,6 +225,9 @@ fn write_canvas_shot(
         preview: None,
         scroll: None,
         search: None,
+        blocks: None,
+        card: None,
+        ai: None,
         status: None,
     };
     let (w, h, px) = render_canvas(&mut cache, &st, SHOT_W, SHOT_H);

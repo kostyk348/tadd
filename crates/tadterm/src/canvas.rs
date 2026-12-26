@@ -7,6 +7,10 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use tadd_proto::{Frame, PaneInfo, Stats, World};
+use crate::blocks::{
+    format_block_row, AiOverlay, AiState, BlockCard, BlocksOverlay, AI_VISIBLE_LINES,
+    CARD_VISIBLE_LINES,
+};
 use crate::copyview::{format_match, scroll_status_line, CopyView, SearchOverlay};
 use crate::font::{Font, FontSet};
 use crate::layout::{
@@ -174,6 +178,12 @@ pub struct CanvasState<'a> {
     pub scroll: Option<&'a CopyView>,
     /// S2: `/` search overlay (input line + results).
     pub search: Option<&'a SearchOverlay>,
+    /// S3: command blocks journal overlay.
+    pub blocks: Option<&'a BlocksOverlay>,
+    /// S3: read-only block card overlay.
+    pub card: Option<&'a BlockCard>,
+    /// S3: AI explain/fix overlay.
+    pub ai: Option<&'a AiOverlay>,
     /// S2: transient status text (bookmark name, errors), bottom-left.
     pub status: Option<&'a str>,
 }
@@ -381,6 +391,7 @@ const HELP_LINES: &[&str] = &[
     "  Tab / o    focus next pane by id (cycle)",
     "  [          scroll view / copy mode of focused pane (j/k PgUp/PgDn g G q)",
     "  /          search pane outputs (Enter search, j/k select, Enter jump, Esc)",
+    "  g          command blocks journal (j/k select, Enter card; r rerun, e explain, f fix)",
     "  s          sync/broadcast toggle for focused pane cluster (⇄ SYNC)",
     "  b / B      bookmark camera as bN / jump to next bookmark",
     "  u          undelete last closed pane",
@@ -776,7 +787,7 @@ pub fn render_canvas(
     // ---- prefix status line (bottom-left) ----
     if st.prefix_pending {
         let pf = cache.fonts.at(12);
-        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · [ scroll · / search · s sync · b/B bookmark · u undelete · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
+        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · [ scroll · / search · g blocks · s sync · b/B bookmark · u undelete · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
         let max_w = (w as i32 - 16).max(10);
         let shown: String = hint.chars().take((max_w / pf.cell_w.max(1) as i32).max(1) as usize).collect();
         let lw = shown.chars().count() as i32 * pf.cell_w as i32;
@@ -889,6 +900,159 @@ pub fn render_canvas(
         }
     }
 
+    // ---- S3 overlays: AI answer > block card > blocks journal ----
+    if let Some(ai) = st.ai {
+        let sf = cache.fonts.at(13);
+        let lh = sf.cell_h as i32;
+        let rows_max = AI_VISIBLE_LINES as i32;
+        let box_w = (w as i32 - 60).min(880).max(300);
+        let box_h = (rows_max + 3) * lh + 18;
+        let box_h = box_h.min(h as i32 - HUD_H as i32 - 20).max(lh * 3 + 12);
+        let bx = (w as i32 - box_w) / 2;
+        let by = HUD_H as i32 + ((h as i32 - HUD_H as i32) - box_h).max(0) / 2;
+        fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
+        stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
+        let mut y = by + 8;
+        let title = ai.title();
+        draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, &title, amber);
+        y += lh;
+        let hint_y = by + box_h - lh - 6;
+        match &ai.state {
+            AiState::Thinking => {
+                draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, "thinking…", amber);
+            }
+            AiState::Done { .. } => {
+                let lines = ai.lines();
+                let (start, end) = ai.visible_range();
+                for l in &lines[start..end] {
+                    if y + lh > hint_y {
+                        break;
+                    }
+                    draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, l, theme.fg);
+                    y += lh;
+                }
+                if lines.is_empty() {
+                    draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, "(empty answer)", dim_text);
+                }
+            }
+            AiState::Error { message } => {
+                let err = format!("! {}", message.replace('\n', " "));
+                fill(&mut buf, w, h, bx + 8, y - 1, box_w - 16, lh, danger);
+                draw_text(&mut buf, w, h, &sf, bx + 12, y, box_w - 24, &err, shade(theme.bg, 0.3));
+            }
+            AiState::NoProvider { .. } => {
+                for l in ai.lines() {
+                    if y + lh > hint_y {
+                        break;
+                    }
+                    draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, &l, theme.fg);
+                    y += lh;
+                }
+            }
+        }
+        let hint = ai.hint();
+        draw_text(&mut buf, w, h, &sf, bx + 10, hint_y, box_w - 20, hint, amber);
+    } else if let Some(card) = st.card {
+        let sf = cache.fonts.at(13);
+        let lh = sf.cell_h as i32;
+        let rows_max = CARD_VISIBLE_LINES as i32;
+        let box_w = (w as i32 - 40).min(1040).max(300);
+        let box_h = (rows_max + 3) * lh + 18;
+        let box_h = box_h.min(h as i32 - HUD_H as i32 - 16).max(lh * 3 + 12);
+        let bx = (w as i32 - box_w) / 2;
+        let by = HUD_H as i32 + ((h as i32 - HUD_H as i32) - box_h).max(0) / 2;
+        fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
+        stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
+        let mut y = by + 8;
+        let header = card.header();
+        draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, &header, amber);
+        y += lh;
+        fill(&mut buf, w, h, bx + 8, y - 2, box_w - 16, 1, border_normal);
+        let hint_y = by + box_h - lh - 6;
+        let vis = card.visible();
+        if vis.is_empty() {
+            draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, "(no output captured)", dim_text);
+        } else {
+            for l in vis {
+                if y + lh > hint_y {
+                    break;
+                }
+                draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, l, theme.fg);
+                y += lh;
+            }
+        }
+        let hint = card.hint();
+        draw_text(&mut buf, w, h, &sf, bx + 10, hint_y, box_w - 20, hint, amber);
+    } else if let Some(bl) = st.blocks {
+        let sf = cache.fonts.at(13);
+        let lh = sf.cell_h as i32;
+        let (start, end) = bl.visible_range();
+        let rows_n = end.saturating_sub(start) as i32;
+        let has_err = bl.error.is_some();
+        let body_rows = rows_n.max(1) + if has_err { 1 } else { 0 };
+        let box_w = (w as i32 - 60).min(940).max(300);
+        let box_h = (2 + body_rows) * lh + 18;
+        let box_h = box_h.min(h as i32 - HUD_H as i32 - 20).max(lh * 3 + 12);
+        let bx = (w as i32 - box_w) / 2;
+        let by = HUD_H as i32 + ((h as i32 - HUD_H as i32) - box_h).max(0) / 2;
+        fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
+        stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
+        let mut y = by + 8;
+        draw_text(
+            &mut buf,
+            w,
+            h,
+            &sf,
+            bx + 10,
+            y,
+            box_w - 20,
+            "BLOCKS — command journal · j/k select · Enter open · Esc/q close",
+            amber,
+        );
+        y += lh;
+        if let Some(err) = &bl.error {
+            let msg = format!("! {}", err.replace('\n', " "));
+            fill(&mut buf, w, h, bx + 8, y - 1, box_w - 16, lh, danger);
+            draw_text(&mut buf, w, h, &sf, bx + 12, y, box_w - 24, &msg, shade(theme.bg, 0.3));
+            y += lh;
+        }
+        let max_chars = (((box_w - 28) / sf.cell_w.max(1) as i32).max(8)) as usize;
+        let footer_y = by + box_h - lh - 6;
+        if bl.blocks.is_empty() {
+            let msg = if has_err {
+                "(no blocks)"
+            } else {
+                "(no blocks yet — source shell/tadd.fish in your shell)"
+            };
+            draw_text(&mut buf, w, h, &sf, bx + 10, y, box_w - 20, msg, dim_text);
+        }
+        for i in start..end {
+            if y + lh > footer_y {
+                break;
+            }
+            let b = &bl.blocks[i];
+            let is_sel = i == bl.selected;
+            if is_sel {
+                fill(&mut buf, w, h, bx + 4, y - 1, box_w - 8, lh, mix(theme.bg, amber, 0.30));
+            }
+            let row = format_block_row(b, max_chars);
+            draw_text(
+                &mut buf,
+                w,
+                h,
+                &sf,
+                bx + 10,
+                y,
+                box_w - 20,
+                &row,
+                if is_sel { title_fg } else { dim_text },
+            );
+            y += lh;
+        }
+        let footer = bl.footer();
+        draw_text(&mut buf, w, h, &sf, bx + 10, footer_y, box_w - 20, &footer, amber);
+    }
+
     // ---- rig scanlines over the whole frame ----
     if theme.scanlines {
         for y in (1..h).step_by(2) {
@@ -976,6 +1140,9 @@ mod tests {
             preview: None,
             scroll: None,
             search: None,
+            blocks: None,
+            card: None,
+            ai: None,
             status: None,
         };
         let (w, h, px) = render_canvas(&mut cache, &st, 1200, 800);
@@ -1021,6 +1188,9 @@ mod tests {
                 preview: None,
                 scroll: None,
                 search: None,
+                blocks: None,
+                card: None,
+                ai: None,
                 status: None,
             };
             let (_w, _h, px) = render_canvas(cache, &st, 1200, 800);
@@ -1058,6 +1228,9 @@ mod tests {
             preview: None,
             scroll: None,
             search: None,
+            blocks: None,
+            card: None,
+            ai: None,
             status: None,
         };
         let (_w, _h, c) = render_canvas(&mut cache, &st1, 1200, 800);
@@ -1087,6 +1260,9 @@ mod tests {
             preview: None,
             scroll: None,
             search: None,
+            blocks: None,
+            card: None,
+            ai: None,
             status: None,
         };
         let (_w, _h, px) = render_canvas(&mut cache, &st, 1200, 800);
@@ -1120,6 +1296,9 @@ mod tests {
             preview: Some(PanePreview { pane: 1, x: 60, y: 0, cols: 58, rows: 16 }),
             scroll: None,
             search: None,
+            blocks: None,
+            card: None,
+            ai: None,
             status: None,
         };
         let (_, _, px) = render_canvas(&mut cache, &st, 1200, 800);
@@ -1147,6 +1326,9 @@ mod tests {
             preview: None,
             scroll: None,
             search: None,
+            blocks: None,
+            card: None,
+            ai: None,
             status: None,
         };
         let (w, h, px2) = render_canvas(&mut cache, &st2, 1200, 800);
@@ -1236,6 +1418,9 @@ mod tests {
                 preview: None,
                 scroll,
                 search: None,
+                blocks: None,
+                card: None,
+                ai: None,
                 status,
             };
             render_canvas(cache, &st, 1200, 800).2
@@ -1301,6 +1486,9 @@ mod tests {
                 preview: None,
                 scroll: None,
                 search: None,
+                blocks: None,
+                card: None,
+                ai: None,
                 status: None,
             };
             render_canvas(cache, &st, 1200, 800).2
@@ -1335,6 +1523,9 @@ mod tests {
                 preview: None,
                 scroll: None,
                 search,
+                blocks: None,
+                card: None,
+                ai: None,
                 status: None,
             };
             render_canvas(cache, &st, 1200, 800).2
@@ -1376,9 +1567,116 @@ mod tests {
     }
 
     #[test]
+    fn blocks_card_and_ai_overlays_render() {
+        use crate::blocks::{AiKind, AiOverlay, AiState, BlockCard, BlocksOverlay};
+        use tadd_proto::{BlockDetail, BlockInfo, BlocksResult};
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: -0.5, y: 0.0, zoom: 1.0 };
+        let mk = |cache: &mut CanvasCache,
+                  blocks: Option<&BlocksOverlay>,
+                  card: Option<&BlockCard>,
+                  ai: Option<&AiOverlay>| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search: None,
+                blocks,
+                card,
+                ai,
+                status: None,
+            };
+            render_canvas(cache, &st, 1200, 800)
+        };
+        let (_, _, plain) = mk(&mut cache, None, None, None);
+
+        let info = |id: &str, cmd: &str, running: bool| BlockInfo {
+            id: id.into(),
+            pane: 0,
+            cmd: cmd.into(),
+            cwd: Some("/tmp".into()),
+            exit_code: if running { None } else { Some(0) },
+            started_ms: 1000,
+            ended_ms: if running { None } else { Some(1012) },
+            duration_ms: if running { None } else { Some(12) },
+            running,
+            output_lines: 1,
+        };
+        // Blocks journal list: 20 blocks -> selection + footer + scroll.
+        let blocks = BlocksOverlay::from_result(BlocksResult {
+            blocks: (0..20)
+                .map(|i| info(&format!("p0-b{i}"), &format!("echo CMD-{i}"), i % 7 == 0))
+                .collect(),
+            total: 25,
+        });
+        let (_, _, list_px) = mk(&mut cache, Some(&blocks), None, None);
+        assert_ne!(plain, list_px, "blocks overlay must draw");
+        let mut blocks2 = blocks.clone();
+        blocks2.move_selection(15);
+        let (_, _, list_px2) = mk(&mut cache, Some(&blocks2), None, None);
+        assert_ne!(list_px, list_px2, "selection movement must change pixels");
+        // Error banner variant.
+        let err = BlocksOverlay::with_error("blocks.list: daemon unavailable");
+        let (_, _, err_px) = mk(&mut cache, Some(&err), None, None);
+        assert_ne!(plain, err_px);
+        assert_ne!(list_px, err_px);
+        // Empty list variant.
+        let empty = BlocksOverlay::from_result(BlocksResult { blocks: vec![], total: 0 });
+        let (_, _, empty_px) = mk(&mut cache, Some(&empty), None, None);
+        assert_ne!(plain, empty_px);
+
+        // Card: header + output + hint; scrolling changes the image.
+        let d = BlockDetail {
+            info: info("p0-b7", "echo HELLO-S3", false),
+            output: (0..40).map(|i| format!("out line {i}")).collect::<Vec<_>>().join("\n"),
+        };
+        let mut card = BlockCard::new(d);
+        let (_, _, card_px) = mk(&mut cache, Some(&blocks), Some(&card), None);
+        assert_ne!(plain, card_px);
+        card.scroll(5);
+        let (_, _, card_px2) = mk(&mut cache, Some(&blocks), Some(&card), None);
+        assert_ne!(card_px, card_px2, "card scroll must change pixels");
+        // Empty output still renders.
+        let mut card_empty = BlockCard::new(BlockDetail {
+            info: info("p0-b8", "", true),
+            output: String::new(),
+        });
+        card_empty.to_bottom();
+        let (_, _, card_empty_px) = mk(&mut cache, None, Some(&card_empty), None);
+        assert_ne!(plain, card_empty_px);
+
+        // AI overlay: thinking, done, error, no-provider; card underneath is hidden.
+        let b = info("p0-b7", "echo HELLO-S3", false);
+        let mut ai = AiOverlay::new(1, AiKind::Explain, b.clone());
+        let (_, _, think_px) = mk(&mut cache, Some(&blocks), Some(&card), Some(&ai));
+        assert_ne!(think_px, card_px, "ai overlay must cover card");
+        ai.state = AiState::Done { text: "AI-EXPLAINED: echo HELLO-S3".into() };
+        let (_, _, done_px) = mk(&mut cache, Some(&blocks), Some(&card), Some(&ai));
+        assert_ne!(think_px, done_px);
+        ai.state = AiState::Error { message: "AI provider timed out after 60s".into() };
+        let (_, _, aerr_px) = mk(&mut cache, Some(&blocks), Some(&card), Some(&ai));
+        assert_ne!(done_px, aerr_px);
+        let nop = AiOverlay::no_provider(2, AiKind::Fix, b);
+        let (_, _, nop_px) = mk(&mut cache, Some(&blocks), Some(&card), Some(&nop));
+        assert_ne!(plain, nop_px);
+        assert_ne!(nop_px, aerr_px);
+    }
+
+    #[test]
     fn help_overlay_mentions_s2_keys() {
         let text = HELP_LINES.join("\n");
-        for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete"] {
+        for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete", "g ", "blocks", "rerun", "explain", "fix"] {
             assert!(text.contains(needle), "help missing {needle:?}");
         }
     }

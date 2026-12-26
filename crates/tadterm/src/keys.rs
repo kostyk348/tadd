@@ -29,6 +29,8 @@ pub enum PrefixCmd {
     BookmarkNext,
     /// S2: `u` — undelete the last closed pane.
     Undelete,
+    /// S3: `g` — command blocks journal overlay.
+    Blocks,
     Cancel,
 }
 
@@ -82,6 +84,7 @@ pub fn prefix_command(logical: &Key) -> Option<PrefixCmd> {
                 '/' => Some(PrefixCmd::Search),
                 's' => Some(PrefixCmd::Sync),
                 'u' => Some(PrefixCmd::Undelete),
+                'g' => Some(PrefixCmd::Blocks),
                 '?' => Some(PrefixCmd::Help),
                 _ => None,
             }
@@ -366,6 +369,7 @@ mod tests {
         assert_eq!(cmd(chr("b")), PrefixCmd::BookmarkAdd);
         assert_eq!(cmd(chr("B")), PrefixCmd::BookmarkNext);
         assert_eq!(cmd(chr("u")), PrefixCmd::Undelete);
+        assert_eq!(cmd(chr("g")), PrefixCmd::Blocks);
         assert_eq!(cmd(named(NamedKey::Escape)), PrefixCmd::Cancel);
         assert_eq!(cmd(named(NamedKey::ArrowLeft)), PrefixCmd::Focus(Dir::Left));
         assert_eq!(cmd(named(NamedKey::ArrowDown)), PrefixCmd::Focus(Dir::Down));
