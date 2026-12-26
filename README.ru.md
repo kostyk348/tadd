@@ -6,8 +6,8 @@
 
 **Демон-терминал и клиент-холст: панели живут на 2D-мире, сессии — как tmux на максималках, а AI-агенты управляют всем через MCP.**
 
-[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-219%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
-[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.4.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-243%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
+[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.5.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Linux%20%C2%B7%20X11-lightgrey)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA)
@@ -39,6 +39,12 @@
   вывод. `Ctrl+B g` — список блоков, `Enter` — карточка блока, `r` — перезапустить, `e` — спросить
   AI-провайдера (`TADD_AI_CMD` — любой CLI: prompt в stdin, ответ в stdout), `f` — получить
   исправление и выполнить его по `Enter`.
+* **Паритет терминала и скорость.** Стили подчёркивания (`SGR 4:1..4:5`), strike, формы курсора
+  DECSCUSR, протокол клавиатуры kitty (push/pop/set/query), гиперссылки OSC 8 (парсятся,
+  `Screen::hyperlink_at`), ANSI insert mode; выделение мышью в scroll view и `y` — копирование в
+  буфер обмена (`xclip` / `xsel` / `wl-copy`); row-damage рендер и троттлинг overview 150 мс —
+  медиана задержки ввод→вывод ≈ 40 мс, кадр 200×60 — 5.0 мс целиком против **0.12 мс** на
+  изменение одной клетки.
 * **AI-ready по умолчанию.** Всё состояние машиночитаемо через Unix-сокет (JSON-RPC): панели,
   геометрия, фокус, камера, broadcast-набор, снимки экранов, поиск, ожидания, **блоки команд**.
   Встроенный stdio **MCP-сервер** (`tadd-mcp`, 15 инструментов) позволяет любому агенту смотреть,
@@ -59,6 +65,8 @@
 | **Блоки команд** — `Ctrl+B g`: панель, код возврата, длительность (`HELLO-S3`) | **Карточка блока** — `Enter`: cmd, exit, длительность, cwd, вывод, `r`/`e`/`f` |
 | ![объяснение](shots/s3-ai-explain.png) | ![после фикса](shots/s3-after-fix.png) |
 | **Explain** — `e`: ответ от `TADD_AI_CMD` в прокручиваемом оверлее | **Fix** — `f`, затем `Enter`: команда выполняется в панели (`AIFIX-42`) |
+| ![подчёркивание](shots/s4-underline.png) | ![выделение](shots/s4-scroll-select.png) |
+| **Паритет S4** — `SGR 4:3` curly / `4:2` double, strike (`9`), формы курсора | **Выделение** — drag в scroll view, `y` копирует в буфер (`xclip -o`) |
 | ![rig](shots/s1-demo-rig.png) | ![rig live](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — янтарный монохром + сканлайны | **Живой демон, rig** — fish, htop, ls, лог |
 
@@ -103,8 +111,9 @@ target/release/tadterm                        # окно-холст
 | `m`, `F1` | fit all | `Space` | следующий шаг зума |
 | `?` | help-оверлей | `Esc` | отмена префикса |
 
-В scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. В поиске: ввод, `Backspace`,
-`Enter` (искать), `j/k` (выбор), `Enter` (прыжок), `Esc` (закрыть).
+В scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`; drag мышью выделяет клетки,
+`y` (или `Ctrl+Shift+C`) копирует выделение в буфер обмена, `Esc` снимает. В поиске: ввод,
+`Backspace`, `Enter` (искать), `j/k` (выбор), `Enter` (прыжок), `Esc` (закрыть).
 
 **Мышь:** клик по панели — фокус; drag заголовка — перенос; drag правого/нижнего края или угла —
 ресайз; drag пустого — пан; колесо — пан (3 клетки), `Shift`+колесо — по горизонтали,
@@ -201,30 +210,36 @@ MCP-клиент с демоном:
 
 | Крейт | Роль | Тесты |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, события OSC 133) | 75 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8) | 82 |
 | [`crates/tadd-proto`](crates/tadd-proto) | типы провода JSON-RPC v3 (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
 | [`crates/tadd`](crates/tadd) | демон: мир панелей, PTY-сессии, broadcast-фанаут, поиск, рецепты, undelete, статистика, персист, журнал блоков (OSC 133) | 13 |
 | [`crates/taddctl`](crates/taddctl) | CLI для каждого RPC-метода | — |
-| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, scroll view, поиск, журнал блоков/действия, темы | 89 |
+| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, журнал блоков/действия, выделение+копия, формы курсора, kitty keys, row damage | 105 |
 | [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP-сервер, 15 инструментов | 42 |
 
 Дизайн-доки: [`docs/CONCEPT.md`](docs/CONCEPT.md) (бесконечный холст + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (ядро + окно), [`docs/S1.md`](docs/S1.md) (холст),
-[`docs/S2.md`](docs/S2.md) (сессии max + MCP).
+[`docs/S2.md`](docs/S2.md) (сессии max + MCP), [`docs/S3.md`](docs/S3.md) (журнал блоков + AI),
+[`docs/S4.md`](docs/S4.md) (паритет + скорость), [`docs/PARITY.md`](docs/PARITY.md) (матрица против
+kitty/wezterm/ghostty/tmux), [`docs/PERF-TADD.md`](docs/PERF-TADD.md) (замеры).
 
 ## Проверено запуском
 
 ```bash
-cargo test --workspace        # 219 тестов, 0 failed; ноль предупреждений
+cargo test --workspace        # 243 теста, 0 failed; ноль предупреждений
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash, echo, скроллбэк, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — split, stty size, attention, exit code, stats, персист
 bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, рецепты, холодный рестарт, undelete
 bash scripts/smoke_s3.sh      # SMOKE_S3 OK — блоки OSC 133, коды выхода, длительности, fish/bash/zsh, fallback
+bash scripts/smoke_s4.sh      # SMOKE_S4 OK — SGR 4:x/9, DECSCUSR, kitty push/query/pop, OSC 8, vttest-реплей
+bash scripts/vttest_corpus.sh # VTTEST_CORPUS OK — меню настоящего vttest 20251205 + replay-корпус
 bash scripts/test_mcp.sh      # MCP TEST OK — реальный демон + tadd-mcp по stdio (15 инструментов)
 bash scripts/e2e_s1.sh        # E2E_S1 OK  — живое окно на DISPLAY=:0: префикс, split, fit, колесо
 bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыжок, sync-фанаут, закладки, undelete
 bash scripts/e2e_s3.sh        # E2E_S3 OK  — блоки, карточка, explain, fix+Enter, rerun
+bash scripts/e2e_s4.sh        # E2E_S4 OK  — живой: underline/strike, формы курсора, kitty keys, drag-выделение + копия в буфер
+bash scripts/perf_latency.sh  # числа: frame/damage рендер (release), живая задержка send-line→wait
 ```
 
 `e2e_*.sh` гоняют настоящее окно через `xdotool`/XTEST на `DISPLAY=:0` и складывают скриншоты в
@@ -238,7 +253,8 @@ bash scripts/e2e_s3.sh        # E2E_S3 OK  — блоки, карточка, exp
 | **S1** | Бесконечный холст: мир, камера/зум, overview, кластеры, миникарта, HUD, префикс, мышь, персист | ✅ готово |
 | **S2** | Broadcast, поиск, scroll view, закладки, undelete, рецепты, холодный рестарт, **MCP-сервер** | ✅ готово (v0.3.0) |
 | **S3** | Журнал блоков команд через OSC 133 (cmd/cwd/exit/длительность/вывод), Explain / Fix / Rerun через `TADD_AI_CMD`, MCP-тулзы блоков | ✅ готово (v0.4.0) |
-| **S4** | Корпус `vttest`, IME, kitty keyboard/graphics, гейты латентности, неделя догфуда | ⏳ дальше |
+| **S4** | Паритет: SGR 4:x/strike, DECSCUSR, kitty keyboard, OSC 8, ANSI IRM, vttest-корпус, выделение+копия, row-damage | ✅ готово (v0.5.0) |
+| **S5** | Кликабельные OSC 8, буферизация кадров mode 2026, IME, kitty graphics/sixel, reflow, выделение на живом экране | ⏳ дальше |
 
 ## Честные границы
 
@@ -248,8 +264,11 @@ bash scripts/e2e_s3.sh        # E2E_S3 OK  — блоки, карточка, exp
 скроллбэк как xterm; broadcast влияет только на ввод и не персистится; **блокам нужна shell-интеграция
 OSC 133** (нет маркеров — нет журнала), журнал живёт в памяти (не персистится), захват вывода —
 простая дельта экрана/скроллбэка (кап 500 строк / 200 КБ); explain/fix требуют `TADD_AI_CMD`, а `f`
-выполняет первую строку ответа как есть; MCP-вызовы блокирующие, без таймаута на чтение; Wayland не
-проверялся (проверен X11); корпуса `vttest` пока нет.
+выполняет первую строку ответа как есть; kitty keyboard покрывает основные флаги (bit0/1/3; bit2
+alternate keys не реализован, shift-only печатные клавиши идут legacy UTF-8); OSC 8 парсятся, но не
+кликабельны; mode 2026 только парсится; выделение — только в scroll view; нет reflow/IME/sixel/kitty
+graphics/лигатур; автотест vttest покрывает меню из `docs/PARITY.md`; MCP-вызовы блокирующие, без
+таймаута на чтение; Wayland не проверялся (проверен X11). Полная матрица: [`docs/PARITY.md`](docs/PARITY.md).
 
 ## Провенанс
 

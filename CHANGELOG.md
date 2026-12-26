@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## 0.5.0 — S4: паритет ввода/вывода и скорость
+
+* `tadd-vt`: SGR `4:x` (single/double/curly/dotted/dashed, биты 10–12 `attrs`), `24` чистит стиль,
+  `9/29` strike; DECSCUSR `CSI Ps SP q` → `cursor_shape` (0..6, сброс по RIS/DECSTR);
+  kitty keyboard protocol (`CSI > flags u` push, `CSI < N u` pop, `CSI = flags ; mode u`,
+  `CSI ? u` query → `CSI ? flags u` в ответ); OSC 8 hyperlinks (id-таблица, `hyperlink_at(row,col)`,
+  перенос при скролле/вставке/удалении/alt-screen; OSC 52 по-прежнему игнорируется); ANSI insert
+  mode (IRM, режим 4); **исправлены три отклонения от xterm**: `ED 3` (`CSI 3J`) чистит только
+  scrollback (не экран), режимы 47/1047 не сохраняют/восстанавливают курсор (только 1049),
+  `ICH` сдвигает широкую пару целиком; replay-корпус `tests/corpus/*.vt` (5 файлов) + `TADD_BLESS`.
+* `tadd-proto` v4 (аддитивно): `Frame.cursor_shape: u8`, `Frame.kitty_flags: u16` (`#[serde(default)]`).
+* `tadterm`: отрисовка стилей подчёркивания 0–4 и strike; формы курсора block/underline/bar с
+  миганием (530 мс) для кодов 0/1/3/5; kitty keyboard в `keys.rs` (`encode_key_ex`: bit0
+  disambiguate, bit1 press/repeat/release, bit3 all-keys; flags=0 — прежние байты); выделение мышью
+  в scroll view (абсолютные координаты снапшота) + `y`/`Ctrl+Shift+C` → `xclip`/`xsel`/`wl-copy`
+  (баннер с подсказкой, если буферного инструмента нет); **скорость**: row-damage `RenderTarget`
+  (FNV-хэш строк, перерисовка только изменившихся строк и старой/новой строки курсора),
+  переиспользование буфера пикселей (без malloc 3.84 МБ/кадр), троттлинг overview 150 мс.
+* Замеры (`docs/PERF-TADD.md`, release): кадр 200×60 — 5.57 → 4.87–5.27 мс; damage одной клетки —
+  0.11–0.13 мс (~40×); debug: Frame 200×60 = 800 µs, JSON 11.3 мс (375 КБ), `send-line→snapshot`
+  медиана 40.2 мс; живая задержка `send-line→wait` медиана 39.9 мс.
+* Скрипты: `scripts/smoke_s4.sh` (`SMOKE_S4 OK`), `scripts/vttest_corpus.sh`
+  (`VTTEST_CORPUS OK` — сборка vttest 20251205 в кэше + 4 сценария через живой демон + replay),
+  `scripts/e2e_s4.sh` (`E2E_S4 OK`), `scripts/perf_latency.sh`, `scripts/perf_daemon.sh`;
+  `docs/PARITY.md` (матрица kitty/wezterm/ghostty/tmux vs tadd), `docs/S4.md`,
+  `crates/tadd/tests/perf_daemon.rs` (`#[ignore]`), `crates/tadd-proto/tests/perf_frame.rs`,
+  `crates/tadterm/tests/perf_render.rs`.
+* Всего 243 теста (vt 82, tadd 13, proto 1, tadterm 105, mcp 42); `SMOKE_S4 OK`, `E2E_S4 OK`,
+  `SMOKE_S3 OK`, `MCP TEST OK`, `SMOKE_S2 OK`.
+
 ## 0.4.0 — S3: журнал блоков команд (OSC 133) + Explain / Fix / Rerun
 
 * `tadd-vt`: события OSC 133 (`Osc133 { kind, payload }`, `Screen::take_osc133()`): A/B/C/D;exit/P,

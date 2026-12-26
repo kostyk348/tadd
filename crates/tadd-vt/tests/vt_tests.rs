@@ -155,8 +155,9 @@ fn ed_3_clears_scrollback() {
     feed(&mut s, "one\r\ntwo\r\nthree\r\nfour");
     assert_eq!(s.scrollback_len(), 2);
     feed(&mut s, "\x1b[3J");
+    // ED 3 erases saved lines (scrollback) only; visible screen is untouched.
     assert_eq!(s.scrollback_len(), 0);
-    assert_eq!(s.text(), "\n");
+    assert_eq!(s.text(), "three\nfour");
 }
 
 #[test]

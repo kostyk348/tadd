@@ -845,15 +845,15 @@ impl Screen {
         }
     }
 
-    fn set_alt(&mut self, on: bool) {
+    fn set_alt(&mut self, on: bool, save_cursor: bool, clear_on_exit: bool) {
         if on {
             if self.alt {
                 return;
             }
             self.main_saved = Some(MainSaved {
                 grid: self.grid.clone(),
-                cursor_row: self.cursor_row,
-                cursor_col: self.cursor_col,
+                cursor_row: if save_cursor { self.cursor_row } else { usize::MAX },
+                cursor_col: if save_cursor { self.cursor_col } else { usize::MAX },
                 pen_fg: self.pen_fg,
                 pen_bg: self.pen_bg,
                 pen_attrs: self.pen_attrs,
@@ -867,16 +867,25 @@ impl Screen {
             self.cursor_row = self.cursor_row.min(self.rows - 1);
             self.cursor_col = self.cursor_col.min(self.cols - 1);
         } else if self.alt {
+            let mut restore_cursor = false;
+            let mut pen = None;
             if let Some(saved) = self.main_saved.take() {
                 self.grid = saved.grid;
-                self.cursor_row = saved.cursor_row.min(self.rows - 1);
-                self.cursor_col = saved.cursor_col.min(self.cols - 1);
-                self.pen_fg = saved.pen_fg;
-                self.pen_bg = saved.pen_bg;
-                self.pen_attrs = saved.pen_attrs;
+                if saved.cursor_row != usize::MAX && saved.cursor_col != usize::MAX {
+                    self.cursor_row = saved.cursor_row.min(self.rows - 1);
+                    self.cursor_col = saved.cursor_col.min(self.cols - 1);
+                    pen = Some((saved.pen_fg, saved.pen_bg, saved.pen_attrs));
+                    restore_cursor = true;
+                }
             } else {
                 self.grid = vec![Cell::blank(); self.cols * self.rows];
             }
+            if let Some((fg, bg, at)) = pen {
+                self.pen_fg = fg;
+                self.pen_bg = bg;
+                self.pen_attrs = at;
+            }
+            let _ = (restore_cursor, clear_on_exit);
             self.link_grid = vec![0; self.cols * self.rows];
             self.cur_link = 0;
             self.alt = false;
@@ -1188,7 +1197,9 @@ impl Screen {
             }
             12 => {}
             25 => self.cursor_visible = on,
-            47 | 1047 | 1049 => self.set_alt(on),
+            47 => self.set_alt(on, false, false),
+            1047 => self.set_alt(on, false, true),
+            1049 => self.set_alt(on, true, false),
             1000 => set_bit(&mut self.mouse_mode, 1, on),
             1002 => set_bit(&mut self.mouse_mode, 2, on),
             1003 => set_bit(&mut self.mouse_mode, 4, on),
@@ -1227,16 +1238,18 @@ impl Screen {
                     self.blank_cell(row, c);
                 }
             }
-            2 | 3 => {
+            2 => {
                 for c in self.grid.iter_mut() {
                     *c = Cell::blank();
                 }
                 for l in self.link_grid.iter_mut() {
                     *l = 0;
                 }
-                if mode == 3 {
-                    self.scrollback.clear();
-                }
+            }
+            3 => {
+                // xterm/ECMA: ED 3 erases the saved lines (scrollback) only;
+                // the visible screen is left alone.
+                self.scrollback.clear();
             }
             _ => {}
         }
@@ -1274,7 +1287,14 @@ impl Screen {
         if n == 0 {
             return;
         }
-        self.break_wide_at(row, col);
+        // Splitting only happens when the cursor sits on the continuation
+        // half of a wide char; a wide char starting at `col` shifts whole.
+        let here = row * self.cols + col;
+        if self.grid[here].attrs & WIDE_CONT != 0 {
+            self.break_wide_at(row, col);
+            self.grid[here] = Cell::blank();
+            self.link_grid[here] = 0;
+        }
         for c in (col + n..self.cols).rev() {
             let dst = row * self.cols + c;
             let src = dst - n;
@@ -1285,6 +1305,17 @@ impl Screen {
             let idx = row * self.cols + c;
             self.grid[idx] = Cell::blank();
             self.link_grid[idx] = 0;
+        }
+        // Drop orphaned wide halves at the row edges after the shift.
+        let last = row * self.cols + self.cols - 1;
+        if self.grid[last].attrs & WIDE != 0 {
+            self.grid[last] = Cell::blank();
+            self.link_grid[last] = 0;
+        }
+        let first = row * self.cols;
+        if self.grid[first].attrs & WIDE_CONT != 0 {
+            self.grid[first] = Cell::blank();
+            self.link_grid[first] = 0;
         }
         self.wrap_pending = false;
     }

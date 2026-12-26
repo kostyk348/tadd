@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "tadd"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde",
@@ -1347,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "tadd-mcp"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "tadd-proto"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "tadd-vt"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "unicode-segmentation",
  "unicode-width",
@@ -1372,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "taddctl"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -1382,7 +1382,7 @@ dependencies = [
 
 [[package]]
 name = "tadterm"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "libc",

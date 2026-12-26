@@ -6,8 +6,8 @@
 
 **A terminal daemon and infinite-canvas client: panes live on a 2D world, sessions behave like tmux on max, and AI agents drive it over MCP.**
 
-[![tests](https://img.shields.io/badge/tests-219%20passing-brightgreen)](#verified-by-running-it)
-[![version](https://img.shields.io/badge/version-0.4.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-243%20passing-brightgreen)](#verified-by-running-it)
+[![version](https://img.shields.io/badge/version-0.5.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
@@ -39,6 +39,12 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
   `Ctrl+B g` lists blocks, `Enter` opens the block card, `r` reruns it, `e` asks an AI provider
   (`TADD_AI_CMD` — any CLI: prompt on stdin, answer on stdout) to explain it, `f` fetches a fix
   and runs it on `Enter`.
+* **Terminal parity & speed.** Underline styles (`SGR 4:1..4:5`), strike, DECSCUSR cursor shapes,
+  kitty keyboard protocol (push/pop/set/query flags), OSC 8 hyperlinks (parsed, `Screen::hyperlink_at`),
+  ANSI insert mode; mouse-drag selection in scroll view with `y` copy to the system clipboard
+  (`xclip` / `xsel` / `wl-copy`); row-damage rendering and a 150 ms overview throttle — live
+  input→output latency median ≈ 40 ms, a 200×60 frame 5.0 ms full vs **0.12 ms** for a 1-cell
+  change.
 * **AI-ready by design.** All state is machine-readable over a Unix socket (JSON-RPC): panes,
   geometry, focus, camera, broadcast set, screen snapshots, search, waits, **command blocks**. A
   bundled stdio **MCP server** (`tadd-mcp`, 15 tools) lets any agent inspect, type, run, wait,
@@ -58,6 +64,8 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
 | **Command blocks** — `Ctrl+B g`: every command with pane, exit code, duration (`HELLO-S3`) | **Block card** — `Enter`: cmd, exit, duration, cwd, captured output, `r`/`e`/`f` |
 | ![explain](shots/s3-ai-explain.png) | ![after fix](shots/s3-after-fix.png) |
 | **Explain** — `e`: answer from `TADD_AI_CMD` in a scrollable overlay | **Fix** — `f` then `Enter`: the suggested command runs in the pane (`AIFIX-42`) |
+| ![underline](shots/s4-underline.png) | ![selection](shots/s4-scroll-select.png) |
+| **S4 parity** — `SGR 4:3` curly / `4:2` double underline, strike (`9`), cursor shapes | **Selection** — mouse drag in scroll view, `y` copies to the clipboard (`xclip -o`) |
 | ![rig theme](shots/s1-demo-rig.png) | ![rig canvas](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — amber monochrome + scanlines | **Live daemon, rig** — fish, htop, ls, log |
 
@@ -102,8 +110,9 @@ Prefix is **`Ctrl+B`** (tmux-style; the prefix itself is never sent to the shell
 | `m`, `F1` | fit all panes | `Space` | next zoom step |
 | `?` | help overlay | `Esc` | cancel prefix |
 
-In scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. In search overlay: type,
-`Backspace`, `Enter` (search), `j/k` (select), `Enter` (jump), `Esc` (close).
+In scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`; drag with the mouse to select
+cells, `y` (or `Ctrl+Shift+C`) copies the selection to the clipboard, `Esc` clears it. In search
+overlay: type, `Backspace`, `Enter` (search), `j/k` (select), `Enter` (jump), `Esc` (close).
 
 **Mouse:** click a pane to focus; drag its title bar to move; drag the right/bottom edge or corner
 to resize; drag empty canvas to pan; wheel pans (3 cells), `Shift`+wheel pans horizontally,
@@ -200,30 +209,36 @@ More in [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
 | Crate | Role | Tests |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133 events) | 75 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8) | 82 |
 | [`crates/tadd-proto`](crates/tadd-proto) | JSON-RPC v3 wire types (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
 | [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence, block journal (OSC 133) | 13 |
 | [`crates/taddctl`](crates/taddctl) | CLI client for every RPC method | — |
-| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, search overlay, block journal/actions, themes | 89 |
+| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, block journal/actions, selection+copy, cursor shapes, kitty keys, row damage | 105 |
 | [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 15 tools | 42 |
 
 Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (core + window), [`docs/S1.md`](docs/S1.md) (canvas),
-[`docs/S2.md`](docs/S2.md) (sessions max + MCP).
+[`docs/S2.md`](docs/S2.md) (sessions max + MCP), [`docs/S3.md`](docs/S3.md) (blocks journal + AI
+actions), [`docs/S4.md`](docs/S4.md) (parity + speed), [`docs/PARITY.md`](docs/PARITY.md) (feature
+matrix vs kitty/wezterm/ghostty/tmux), [`docs/PERF-TADD.md`](docs/PERF-TADD.md) (measured numbers).
 
 ## Verified by running it
 
 ```bash
-cargo test --workspace        # 219 tests, 0 failed; zero warnings
+cargo test --workspace        # 243 tests, 0 failed; zero warnings
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash session, echo, scrollback, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — splits, stty size, attention, exit code, stats, persistence
 bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, recipes, cold restore, undelete
 bash scripts/smoke_s3.sh      # SMOKE_S3 OK — OSC 133 blocks, exit codes, durations, fish/bash/zsh, fallback
+bash scripts/smoke_s4.sh      # SMOKE_S4 OK — SGR 4:x/9, DECSCUSR, kitty push/query/pop, OSC 8, vttest replay
+bash scripts/vttest_corpus.sh # VTTEST_CORPUS OK — real vttest 20251205 menus + replay corpus
 bash scripts/test_mcp.sh      # MCP TEST OK — real daemon + tadd-mcp over stdio (15 tools)
 bash scripts/e2e_s1.sh        # E2E_S1 OK  — live window on DISPLAY=:0: prefix, split, fit, wheel
 bash scripts/e2e_s2.sh        # E2E_S2 OK  — live: scroll view, search jump, sync fan-out, bookmarks, undelete
 bash scripts/e2e_s3.sh        # E2E_S3 OK  — live: blocks list, card, explain, fix+Enter, rerun
+bash scripts/e2e_s4.sh        # E2E_S4 OK  — live: underline/strike, cursor shapes, kitty keys, drag-select + copy to clipboard
+bash scripts/perf_latency.sh  # perf numbers: frame/damage render (release), live send-line→wait latency
 ```
 
 `e2e_*.sh` drive a real window with `xdotool`/XTEST on `DISPLAY=:0` and save screenshots into
@@ -238,7 +253,8 @@ bash scripts/e2e_s3.sh        # E2E_S3 OK  — live: blocks list, card, explain,
 | **S1** | Infinite canvas: world, camera/zoom, overview, clusters, minimap, HUD, prefix, mouse, persistence | ✅ done |
 | **S2** | Broadcast, search, scroll view, bookmarks, undelete, recipes, cold restore, **MCP server** | ✅ done (v0.3.0) |
 | **S3** | Command-block journal via OSC 133 (cmd/cwd/exit/duration/output), Explain / Fix / Rerun via `TADD_AI_CMD`, MCP blocks tools | ✅ done (v0.4.0) |
-| **S4** | `vttest` corpus, IME, kitty keyboard/graphics, latency gates, week of dogfooding | ⏳ next |
+| **S4** | Parity: SGR 4:x/strike, DECSCUSR, kitty keyboard, OSC 8, ANSI IRM, vttest corpus, selection+copy, row-damage speed | ✅ done (v0.5.0) |
+| **S5** | OSC 8 clickable links, mode 2026 frame buffering, IME, kitty graphics/sixel, reflow, selection on the live screen | ⏳ next |
 
 ## Honest limits
 
@@ -248,8 +264,11 @@ no IME / clipboard / mouse text selection; scroll view is read-only (no yank); s
 affects input only and is not persisted; **blocks need OSC 133 shell integration** (no markers — no
 journal), the journal is in-memory only (not persisted), output capture is a simple screen/scrollback
 delta (capped 500 lines / 200 KB); explain/fix need `TADD_AI_CMD` and `f` runs the first line of the
-answer as-is; MCP calls block without a read timeout; Wayland path is untested (X11 verified); no
-`vttest` corpus yet.
+answer as-is; kitty keyboard maps the common flags (bit0/1/3; bit2 alternate keys is not
+implemented, shift-only printable keys stay legacy UTF-8); OSC 8 links are parsed but not clickable;
+mode 2026 is parsed only; selection works in scroll view only; no reflow/IME/sixel/kitty
+graphics/ligatures; `vttest` automation covers the menus listed in `docs/PARITY.md`; MCP calls block
+without a read timeout; Wayland path is untested (X11 verified). Full matrix: [`docs/PARITY.md`](docs/PARITY.md).
 
 ## Provenance
 
