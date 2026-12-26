@@ -6,12 +6,12 @@
 
 **A terminal daemon and infinite-canvas client: panes live on a 2D world, sessions behave like tmux on max, and AI agents drive it over MCP.**
 
-[![tests](https://img.shields.io/badge/tests-189%20passing-brightgreen)](#verified-by-running-it)
-[![version](https://img.shields.io/badge/version-0.3.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-219%20passing-brightgreen)](#verified-by-running-it)
+[![version](https://img.shields.io/badge/version-0.4.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
-[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2013%20tools-ffb000)](#-mcp-for-ai-agents)
+[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2015%20tools-ffb000)](#-mcp-for-ai-agents)
 
 <br>
 
@@ -34,10 +34,15 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
   scrollback, **search across every pane's output** with jump-to-line, **undo close** (screen and
   scrollback come back, a fresh shell attaches), **recipes** (`taddctl up dev.toml`) that rebuild a
   whole world, bookmarks, and a cold restart that restores the world *and* its scrollback.
+* **Command journal + AI actions.** Shell integration (OSC 133, shipped for fish/bash/zsh in
+  `shell/`) turns every command into a block: command line, cwd, exit code, duration, output.
+  `Ctrl+B g` lists blocks, `Enter` opens the block card, `r` reruns it, `e` asks an AI provider
+  (`TADD_AI_CMD` — any CLI: prompt on stdin, answer on stdout) to explain it, `f` fetches a fix
+  and runs it on `Enter`.
 * **AI-ready by design.** All state is machine-readable over a Unix socket (JSON-RPC): panes,
-  geometry, focus, camera, broadcast set, screen snapshots, search, waits. A bundled stdio
-  **MCP server** (`tadd-mcp`, 13 tools) lets any agent inspect, type, run, wait, split, search and
-  broadcast in a real terminal — no screen scraping.
+  geometry, focus, camera, broadcast set, screen snapshots, search, waits, **command blocks**. A
+  bundled stdio **MCP server** (`tadd-mcp`, 15 tools) lets any agent inspect, type, run, wait,
+  split, search, broadcast and read command history in a real terminal — no screen scraping.
 * **Zero GPU, zero cloud, zero accounts.** CPU renderer (`winit` + `softbuffer` + `ab_glyph`),
   own VT500 parser, own screen model, own protocol. Nothing phones home.
 
@@ -49,6 +54,10 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
 | **Canvas** — 4 panes, live text, focus ring, cluster, minimap, HUD (`--theme calm`) | **Scroll view** — `Ctrl+B [` snapshots the scrollback, `[SCROLL 1/41]`, cursor hidden |
 | ![search overlay](shots/s2-search.png) | ![overview](shots/s1-fit-overview.png) |
 | **Search** — `Ctrl+B /`, `SB-37` → `matches 1 / total 1`, Enter jumps and highlights | **Overview** — `F1` / zoom < 60 %: live thumbnails, statuses, CPU bars |
+| ![blocks list](shots/s3-blocks.png) | ![block card](shots/s3-card.png) |
+| **Command blocks** — `Ctrl+B g`: every command with pane, exit code, duration (`HELLO-S3`) | **Block card** — `Enter`: cmd, exit, duration, cwd, captured output, `r`/`e`/`f` |
+| ![explain](shots/s3-ai-explain.png) | ![after fix](shots/s3-after-fix.png) |
+| **Explain** — `e`: answer from `TADD_AI_CMD` in a scrollable overlay | **Fix** — `f` then `Enter`: the suggested command runs in the pane (`AIFIX-42`) |
 | ![rig theme](shots/s1-demo-rig.png) | ![rig canvas](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — amber monochrome + scanlines | **Live daemon, rig** — fish, htop, ls, log |
 
@@ -83,15 +92,15 @@ Prefix is **`Ctrl+B`** (tmux-style; the prefix itself is never sent to the shell
 
 | Key | Action | Key | Action |
 |---|---|---|---|
-| `n` / `\|` | split right | `[` | scroll view (snapshots scrollback) |
-| `d` / `-` | split down | `/` | search overlay → jump to match |
+| `n` / `\|` | split right | `/` | search overlay → jump to match |
+| `d` / `-` | split down | `b` / `B` | save bookmark `bN` / jump to next bookmark |
 | `x` | close pane | `s` | broadcast input to the focused pane's cluster |
-| `h/j/k/l`, arrows | directional focus | `b` / `B` | save bookmark `bN` / jump to next bookmark |
-| `Tab`, `o` | next pane | `u` | undelete last closed pane |
-| `z`, `F2` | present (fit focused pane / restore) | `c` | center camera on focused pane |
-| `m`, `F1` | fit all panes | `0` | zoom 100 % |
-| `Space` | next zoom step | `?` | help overlay |
-| `Esc` | cancel prefix | | |
+| `g` | block journal (`Enter` card, `r`/`e`/`f`) | `[` | scroll view (snapshots scrollback) |
+| `h/j/k/l`, arrows | directional focus | `u` | undelete last closed pane |
+| `Tab`, `o` | next pane | `c` | center camera on focused pane |
+| `z`, `F2` | present (fit focused pane / restore) | `0` | zoom 100 % |
+| `m`, `F1` | fit all panes | `Space` | next zoom step |
+| `?` | help overlay | `Esc` | cancel prefix |
 
 In scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. In search overlay: type,
 `Backspace`, `Enter` (search), `j/k` (select), `Enter` (jump), `Esc` (close).
@@ -100,6 +109,29 @@ In scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. In search ov
 to resize; drag empty canvas to pan; wheel pans (3 cells), `Shift`+wheel pans horizontally,
 `Ctrl`+wheel zooms around the cursor; click the minimap to jump; double-click empty canvas to fit
 all. Themes: `--theme calm` (default) and `--theme rig` (amber monochrome + scanlines).
+
+## Shell integration & AI actions
+
+For the command journal your shell must emit OSC 133 markers (prompt / command / output / exit):
+
+```bash
+echo 'source /path/to/tadd/shell/tadd.fish' >> ~/.config/fish/config.fish   # or . shell/tadd.bash / tadd.zsh
+```
+
+fish 4.9+ already emits some OSC 133 markers natively (`mark-prompt`); `shell/tadd.fish` detects
+that and never doubles markers. For a shell without markers (`/bin/sh`) there are simply no blocks.
+
+The `e` (explain) and `f` (fix) keys call an **external provider** — any command that reads the
+prompt from stdin and prints the answer to stdout:
+
+```bash
+export TADD_AI_CMD='my-llm-cli'          # any CLI; prompt on stdin, answer on stdout (60 s timeout)
+export TADD_AI_CMD="$PWD/scripts/fake_ai.sh"  # deterministic demo/test provider
+```
+
+`f` shows the answer; `Enter` executes the first non-empty line of it in the block's pane. Without
+`TADD_AI_CMD` the overlay explains how to set it (nothing crashes). The journal itself is available
+to agents as MCP tools `tadd_blocks` / `tadd_block` and `taddctl blocks` / `taddctl block <id>`.
 
 ## Recipes
 
@@ -148,6 +180,8 @@ to the daemon:
 | `tadd_search` | search outputs (matches with pane/line/scrollback flag) |
 | `tadd_broadcast` | set/clear the broadcast input set |
 | `tadd_undelete` | restore the last closed pane |
+| `tadd_blocks` | recent command blocks of a session (`pane?`, `limit?`) |
+| `tadd_block` | one block card: cmd, exit, duration, cwd, output (`id`) |
 
 More in [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
@@ -166,12 +200,12 @@ More in [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
 | Crate | Role | Tests |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`) | 70 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133 events) | 75 |
 | [`crates/tadd-proto`](crates/tadd-proto) | JSON-RPC v3 wire types (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
-| [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence | 8 |
+| [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence, block journal (OSC 133) | 13 |
 | [`crates/taddctl`](crates/taddctl) | CLI client for every RPC method | — |
-| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, search overlay, themes | 71 |
-| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 13 tools | 40 |
+| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, search overlay, block journal/actions, themes | 89 |
+| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 15 tools | 42 |
 
 Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (core + window), [`docs/S1.md`](docs/S1.md) (canvas),
@@ -180,14 +214,16 @@ Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + 
 ## Verified by running it
 
 ```bash
-cargo test --workspace        # 189 tests, 0 failed; zero warnings
+cargo test --workspace        # 219 tests, 0 failed; zero warnings
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash session, echo, scrollback, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — splits, stty size, attention, exit code, stats, persistence
 bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, recipes, cold restore, undelete
-bash scripts/test_mcp.sh      # MCP TEST OK — real daemon + tadd-mcp over stdio
+bash scripts/smoke_s3.sh      # SMOKE_S3 OK — OSC 133 blocks, exit codes, durations, fish/bash/zsh, fallback
+bash scripts/test_mcp.sh      # MCP TEST OK — real daemon + tadd-mcp over stdio (15 tools)
 bash scripts/e2e_s1.sh        # E2E_S1 OK  — live window on DISPLAY=:0: prefix, split, fit, wheel
 bash scripts/e2e_s2.sh        # E2E_S2 OK  — live: scroll view, search jump, sync fan-out, bookmarks, undelete
+bash scripts/e2e_s3.sh        # E2E_S3 OK  — live: blocks list, card, explain, fix+Enter, rerun
 ```
 
 `e2e_*.sh` drive a real window with `xdotool`/XTEST on `DISPLAY=:0` and save screenshots into
@@ -201,16 +237,19 @@ bash scripts/e2e_s2.sh        # E2E_S2 OK  — live: scroll view, search jump, s
 | **S0** | VT parser, daemon, JSON-RPC, CPU-rendered window | ✅ done |
 | **S1** | Infinite canvas: world, camera/zoom, overview, clusters, minimap, HUD, prefix, mouse, persistence | ✅ done |
 | **S2** | Broadcast, search, scroll view, bookmarks, undelete, recipes, cold restore, **MCP server** | ✅ done (v0.3.0) |
-| **S3** | Command-block journal via OSC 133 (cmd/cwd/exit/duration/output), Ask / Explain / Fix / Rerun, agent loop | ⏳ next |
-| **S4** | `vttest` corpus, IME, kitty keyboard/graphics, latency gates, week of dogfooding | ⏳ |
+| **S3** | Command-block journal via OSC 133 (cmd/cwd/exit/duration/output), Explain / Fix / Rerun via `TADD_AI_CMD`, MCP blocks tools | ✅ done (v0.4.0) |
+| **S4** | `vttest` corpus, IME, kitty keyboard/graphics, latency gates, week of dogfooding | ⏳ next |
 
 ## Honest limits
 
 Read [`LIMITATIONS.md`](LIMITATIONS.md) before trusting anything. Highlights: no reflow on resize;
 no IME / clipboard / mouse text selection; scroll view is read-only (no yank); scrollback is capped
-(5000 lines live, last 2000 restored); `clear` (`ESC[3J`) wipes scrollback like xterm; broadcast
-affects input only and is not persisted; MCP calls block without a read timeout; Wayland path is
-untested (X11 verified); no `vttest` corpus yet.
+(5000 lines live, last 2000 restored); `clear` (`ESC[3J]`) wipes scrollback like xterm; broadcast
+affects input only and is not persisted; **blocks need OSC 133 shell integration** (no markers — no
+journal), the journal is in-memory only (not persisted), output capture is a simple screen/scrollback
+delta (capped 500 lines / 200 KB); explain/fix need `TADD_AI_CMD` and `f` runs the first line of the
+answer as-is; MCP calls block without a read timeout; Wayland path is untested (X11 verified); no
+`vttest` corpus yet.
 
 ## Provenance
 

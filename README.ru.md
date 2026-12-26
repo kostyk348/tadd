@@ -6,12 +6,12 @@
 
 **Демон-терминал и клиент-холст: панели живут на 2D-мире, сессии — как tmux на максималках, а AI-агенты управляют всем через MCP.**
 
-[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-189%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
-[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.3.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-219%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
+[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.4.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Linux%20%C2%B7%20X11-lightgrey)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA)
-[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2013%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-ffb000)](#-mcp-%D0%B4%D0%BB%D1%8F-ai-%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2)
+[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2015%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-ffb000)](#-mcp-%D0%B4%D0%BB%D1%8F-ai-%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D0%BE%D0%B2)
 
 <br>
 
@@ -34,11 +34,16 @@
   **поиск по выводам всех панелей** с прыжком к строке, **undo close** (экран и скроллбэк
   возвращаются, шелл — новый), **рецепты** (`taddctl up dev.toml`), перестраивающие мир целиком,
   закладки и холодный рестарт, который восстанавливает мир *и* его скроллбэк.
+* **Журнал команд + AI-действия.** Shell-интеграция (OSC 133, скрипты для fish/bash/zsh в
+  `shell/`) превращает каждую команду в блок: строка команды, cwd, код возврата, длительность,
+  вывод. `Ctrl+B g` — список блоков, `Enter` — карточка блока, `r` — перезапустить, `e` — спросить
+  AI-провайдера (`TADD_AI_CMD` — любой CLI: prompt в stdin, ответ в stdout), `f` — получить
+  исправление и выполнить его по `Enter`.
 * **AI-ready по умолчанию.** Всё состояние машиночитаемо через Unix-сокет (JSON-RPC): панели,
-  геометрия, фокус, камера, broadcast-набор, снимки экранов, поиск, ожидания. Встроенный stdio
-  **MCP-сервер** (`tadd-mcp`, 13 инструментов) позволяет любому агенту смотреть, печатать,
-  запускать, ждать, делить панели, искать и рассылать ввод в настоящем терминале — без скрейпинга
-  экрана.
+  геометрия, фокус, камера, broadcast-набор, снимки экранов, поиск, ожидания, **блоки команд**.
+  Встроенный stdio **MCP-сервер** (`tadd-mcp`, 15 инструментов) позволяет любому агенту смотреть,
+  печатать, запускать, ждать, делить панели, искать, рассылать ввод и читать историю команд в
+  настоящем терминале — без скрейпинга экрана.
 * **Ноль GPU, ноль облака, ноль аккаунтов.** CPU-рендер (`winit` + `softbuffer` + `ab_glyph`),
   собственный VT500-парсер, собственная модель экрана, собственный протокол. Никто никуда не звонит.
 
@@ -50,6 +55,10 @@
 | **Холст** — 4 панели, живой текст, фокусная рамка, кластер, миникарта, HUD (`--theme calm`) | **Scroll view** — `Ctrl+B [` снимает скроллбэк, `[SCROLL 1/41]`, курсор скрыт |
 | ![поиск](shots/s2-search.png) | ![overview](shots/s1-fit-overview.png) |
 | **Поиск** — `Ctrl+B /`, `SB-37` → `matches 1 / total 1`, Enter прыгает и подсвечивает | **Overview** — `F1` / zoom < 60 %: живые миниатюры, статусы, CPU-бары |
+| ![список блоков](shots/s3-blocks.png) | ![карточка блока](shots/s3-card.png) |
+| **Блоки команд** — `Ctrl+B g`: панель, код возврата, длительность (`HELLO-S3`) | **Карточка блока** — `Enter`: cmd, exit, длительность, cwd, вывод, `r`/`e`/`f` |
+| ![объяснение](shots/s3-ai-explain.png) | ![после фикса](shots/s3-after-fix.png) |
+| **Explain** — `e`: ответ от `TADD_AI_CMD` в прокручиваемом оверлее | **Fix** — `f`, затем `Enter`: команда выполняется в панели (`AIFIX-42`) |
 | ![rig](shots/s1-demo-rig.png) | ![rig live](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — янтарный монохром + сканлайны | **Живой демон, rig** — fish, htop, ls, лог |
 
@@ -84,15 +93,15 @@ target/release/tadterm                        # окно-холст
 
 | Клавиша | Действие | Клавиша | Действие |
 |---|---|---|---|
-| `n` / `\|` | split вправо | `[` | scroll view (снимок скроллбэка) |
-| `d` / `-` | split вниз | `/` | оверлей поиска → прыжок к совпадению |
+| `n` / `\|` | split вправо | `/` | оверлей поиска → прыжок к совпадению |
+| `d` / `-` | split вниз | `b` / `B` | закладка `bN` / к следующей закладке |
 | `x` | закрыть панель | `s` | broadcast ввода на кластер фокусной панели |
-| `h/j/k/l`, стрелки | направленный фокус | `b` / `B` | закладка `bN` / к следующей закладке |
-| `Tab`, `o` | следующая панель | `u` | undelete последней закрытой панели |
-| `z`, `F2` | present (вписать фокусную / вернуть) | `c` | центрировать камеру на фокусной |
-| `m`, `F1` | fit all | `0` | zoom 100 % |
-| `Space` | следующий шаг зума | `?` | help-оверлей |
-| `Esc` | отмена префикса | | |
+| `g` | журнал блоков (`Enter` карточка, `r`/`e`/`f`) | `[` | scroll view (снимок скроллбэка) |
+| `h/j/k/l`, стрелки | направленный фокус | `u` | undelete последней закрытой панели |
+| `Tab`, `o` | следующая панель | `c` | центрировать камеру на фокусной |
+| `z`, `F2` | present (вписать фокусную / вернуть) | `0` | zoom 100 % |
+| `m`, `F1` | fit all | `Space` | следующий шаг зума |
+| `?` | help-оверлей | `Esc` | отмена префикса |
 
 В scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`. В поиске: ввод, `Backspace`,
 `Enter` (искать), `j/k` (выбор), `Enter` (прыжок), `Esc` (закрыть).
@@ -101,6 +110,29 @@ target/release/tadterm                        # окно-холст
 ресайз; drag пустого — пан; колесо — пан (3 клетки), `Shift`+колесо — по горизонтали,
 `Ctrl`+колесо — зум вокруг курсора; клик по миникарте — прыжок; double-click по пустому — fit all.
 Темы: `--theme calm` (дефолт) и `--theme rig` (янтарный монохром + сканлайны).
+
+## Shell-интеграция и AI-действия
+
+Чтобы работал журнал блоков, шелл должен слать маркеры OSC 133 (prompt / команда / вывод / выход):
+
+```bash
+echo 'source /path/to/tadd/shell/tadd.fish' >> ~/.config/fish/config.fish   # или . shell/tadd.bash / tadd.zsh
+```
+
+fish 4.9+ сам шлёт часть маркеров OSC 133 (native `mark-prompt`); `shell/tadd.fish` это
+распознаёт и не дублирует маркеры. Для шелла без маркеров (`/bin/sh`) блоков просто нет.
+
+Клавиши `e` (explain) и `f` (fix) зовут **внешнего провайдера** — любую команду, которая читает
+prompt из stdin и печатает ответ в stdout:
+
+```bash
+export TADD_AI_CMD='my-llm-cli'          # любой CLI; prompt в stdin, ответ в stdout (таймаут 60 с)
+export TADD_AI_CMD="$PWD/scripts/fake_ai.sh"  # детерминированный демо/тестовый провайдер
+```
+
+`f` показывает ответ; `Enter` выполняет первую непустую строку в панели блока. Без `TADD_AI_CMD`
+оверлей объясняет, как его задать (ничего не падает). Сам журнал доступен агентам как MCP-тулзы
+`tadd_blocks` / `tadd_block` и через `taddctl blocks` / `taddctl block <id>`.
 
 ## Рецепты
 
@@ -149,6 +181,8 @@ MCP-клиент с демоном:
 | `tadd_search` | поиск по выводам (панель/строка/признак scrollback) |
 | `tadd_broadcast` | задать/снять broadcast-набор |
 | `tadd_undelete` | вернуть последнюю закрытую панель |
+| `tadd_blocks` | последние блоки команд сессии (`pane?`, `limit?`) |
+| `tadd_block` | карточка блока: cmd, exit, длительность, cwd, вывод (`id`) |
 
 Подробнее — [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
@@ -167,12 +201,12 @@ MCP-клиент с демоном:
 
 | Крейт | Роль | Тесты |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`) | 70 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, события OSC 133) | 75 |
 | [`crates/tadd-proto`](crates/tadd-proto) | типы провода JSON-RPC v3 (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
-| [`crates/tadd`](crates/tadd) | демон: мир панелей, PTY-сессии, broadcast-фанаут, поиск, рецепты, undelete, статистика, персист | 8 |
+| [`crates/tadd`](crates/tadd) | демон: мир панелей, PTY-сессии, broadcast-фанаут, поиск, рецепты, undelete, статистика, персист, журнал блоков (OSC 133) | 13 |
 | [`crates/taddctl`](crates/taddctl) | CLI для каждого RPC-метода | — |
-| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, scroll view, поиск, темы | 71 |
-| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP-сервер, 13 инструментов | 40 |
+| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, scroll view, поиск, журнал блоков/действия, темы | 89 |
+| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP-сервер, 15 инструментов | 42 |
 
 Дизайн-доки: [`docs/CONCEPT.md`](docs/CONCEPT.md) (бесконечный холст + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (ядро + окно), [`docs/S1.md`](docs/S1.md) (холст),
@@ -181,14 +215,16 @@ MCP-клиент с демоном:
 ## Проверено запуском
 
 ```bash
-cargo test --workspace        # 189 тестов, 0 failed; ноль предупреждений
+cargo test --workspace        # 219 тестов, 0 failed; ноль предупреждений
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash, echo, скроллбэк, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — split, stty size, attention, exit code, stats, персист
 bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, рецепты, холодный рестарт, undelete
-bash scripts/test_mcp.sh      # MCP TEST OK — реальный демон + tadd-mcp по stdio
+bash scripts/smoke_s3.sh      # SMOKE_S3 OK — блоки OSC 133, коды выхода, длительности, fish/bash/zsh, fallback
+bash scripts/test_mcp.sh      # MCP TEST OK — реальный демон + tadd-mcp по stdio (15 инструментов)
 bash scripts/e2e_s1.sh        # E2E_S1 OK  — живое окно на DISPLAY=:0: префикс, split, fit, колесо
 bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыжок, sync-фанаут, закладки, undelete
+bash scripts/e2e_s3.sh        # E2E_S3 OK  — блоки, карточка, explain, fix+Enter, rerun
 ```
 
 `e2e_*.sh` гоняют настоящее окно через `xdotool`/XTEST на `DISPLAY=:0` и складывают скриншоты в
@@ -201,16 +237,19 @@ bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыж�
 | **S0** | VT-парсер, демон, JSON-RPC, CPU-окно | ✅ готово |
 | **S1** | Бесконечный холст: мир, камера/зум, overview, кластеры, миникарта, HUD, префикс, мышь, персист | ✅ готово |
 | **S2** | Broadcast, поиск, scroll view, закладки, undelete, рецепты, холодный рестарт, **MCP-сервер** | ✅ готово (v0.3.0) |
-| **S3** | Журнал блоков команд через OSC 133 (cmd/cwd/exit/длительность/вывод), Ask / Explain / Fix / Rerun, агент-цикл | ⏳ дальше |
-| **S4** | Корпус `vttest`, IME, kitty keyboard/graphics, гейты латентности, неделя догфуда | ⏳ |
+| **S3** | Журнал блоков команд через OSC 133 (cmd/cwd/exit/длительность/вывод), Explain / Fix / Rerun через `TADD_AI_CMD`, MCP-тулзы блоков | ✅ готово (v0.4.0) |
+| **S4** | Корпус `vttest`, IME, kitty keyboard/graphics, гейты латентности, неделя догфуда | ⏳ дальше |
 
 ## Честные границы
 
 Прочитай [`LIMITATIONS.md`](LIMITATIONS.md), прежде чем чему-то верить. Главное: нет reflow при
 ресайзе; нет IME / буфера обмена / выделения мышью; scroll view только для чтения (без yank);
-скроллбэк капнут (5000 строк живьём, последние 2000 восстанавливаются); `clear` (`ESC[3J`) чистит
-скроллбэк как xterm; broadcast влияет только на ввод и не персистится; MCP-вызовы блокирующие, без
-таймаута на чтение; Wayland не проверялся (проверен X11); корпуса `vttest` пока нет.
+скроллбэк капнут (5000 строк живьём, последние 2000 восстанавливаются); `clear` (`ESC[3J]`) чистит
+скроллбэк как xterm; broadcast влияет только на ввод и не персистится; **блокам нужна shell-интеграция
+OSC 133** (нет маркеров — нет журнала), журнал живёт в памяти (не персистится), захват вывода —
+простая дельта экрана/скроллбэка (кап 500 строк / 200 КБ); explain/fix требуют `TADD_AI_CMD`, а `f`
+выполняет первую строку ответа как есть; MCP-вызовы блокирующие, без таймаута на чтение; Wayland не
+проверялся (проверен X11); корпуса `vttest` пока нет.
 
 ## Провенанс
 
