@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## 0.6.0 — S5: ссылки, синхронный кадр, выделение живьём
+
+* `tadd` (демон): mode 2026 (synchronized output) — пока `sync_output()` активен, событие `frame`
+  панели не публикуется (seq не растёт); после снятия — ровно один актуальный кадр; `snapshot`/
+  `attach` всегда актуальны; poll-таймаут 20 мс без busy-spin; тест `crates/tadd/tests/s5_sync.rs`.
+* `taddctl links [--pane N] [--json]` — список `row col len uri` из кадра.
+* `tadd-mcp`: `tadd_snapshot` получил параметр `links` (bool, default false) — секция `--- links ---`;
+  инструментов по-прежнему 15, `test_mcp.sh` проверяет 14 ответов.
+* `tadd-vt` / `tadd-proto`: `HyperlinkSpan` + `Screen::hyperlink_spans()`, `Frame.links` (`LinkSpan
+  {row,col,len,uri}`); **паритет по итогам sanguis-2**: `SGR 4:x` маппится 1..5 → стили 0..4
+  (single..dashed), `SGR 21` — double underline (а не сброс bold), DEC 1048 save/restore курсора,
+  DECOM (`?6`) — CUP/VPA от scroll-региона, OSC 1 — только icon title (`icon_title()`), `38/48`
+  клампятся к 255 и невалидный introducer не съедает следующий SGR, HTS (`ESC H`) и TBC (`CSI 0/3 g`)
+  с таб-стопами, BCE — стирание заливает текущий фон (`erased_cell()`). 21 кейс sanguis перешёл в PASS.
+* `tadterm`: кликабельные OSC 8 (подчёркивание + hover-подсветка; клик без drag запускает
+  `TADD_OPEN_CMD` или `xdg-open` с URI одним аргументом, без shell, не блокируя UI; ошибка spawn —
+  баннер); drag-выделение на живом экране (прямоугольник клеток, tint-подсветка, `y`/`Ctrl+Shift+C`
+  копируют из текущего кадра, `Esc`/клик вне/смена фокуса/закрытие панели сбрасывают); новые
+  `links.rs`, `LiveSelection`; 104 unit-теста.
+* Скрипты: `scripts/smoke_s5.sh` (`SMOKE_S5 OK`), `scripts/fake_open.sh`, `scripts/e2e_s5.sh`
+  (`E2E_S5 OK` — клик по ссылке → лог fake opener, drag+LIVE-COPY → xclip, регресс s2/s3/s4),
+  скриншоты `shots/s5-*.png`; `docs/S5.md`; обновлены `docs/PARITY.md`, `scripts/test_mcp.sh`.
+* Всего 255 тестов (vt 85, tadd 14, proto 1, tadterm 112, mcp 43); `SMOKE_S5 OK`, `E2E_S5 OK`,
+  `SMOKE_S4 OK`, `MCP TEST OK`.
+
 ## 0.5.0 — S4: паритет ввода/вывода и скорость
 
 * `tadd-vt`: SGR `4:x` (single/double/curly/dotted/dashed, биты 10–12 `attrs`), `24` чистит стиль,

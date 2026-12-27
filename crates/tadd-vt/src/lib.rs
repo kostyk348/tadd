@@ -158,6 +158,12 @@ pub struct Screen {
     last_osc133: Option<String>,
     osc133_events: Vec<Osc133>,
     sync_output: bool,
+    /// DECOM (mode 6): cursor addressing is relative to scroll region.
+    origin_mode: bool,
+    /// OSC 1 icon title (window title lives in `title`).
+    icon_title: String,
+    /// Custom tab stops (HTS/TBC); default every 8 columns.
+    tab_stops: Vec<bool>,
     cursor_shape: u8,
     kitty_flags: u16,
     /// Kitty keyboard protocol flag stack (`CSI > flags u` / `CSI < N u`).
@@ -216,6 +222,9 @@ impl Screen {
             last_osc133: None,
             osc133_events: Vec::new(),
             sync_output: false,
+            origin_mode: false,
+            icon_title: String::new(),
+            tab_stops: default_tabs(cols),
             cursor_shape: 0,
             kitty_flags: 0,
             kitty_stack: Vec::new(),
@@ -341,6 +350,11 @@ impl Screen {
                 self.line_feed();
             }
             b'M' => self.reverse_index(),
+            b'H' => {
+                if self.cursor_col < self.tab_stops.len() {
+                    self.tab_stops[self.cursor_col] = true;
+                }
+            }
             b'c' => self.reset(),
             b'\\' => {}
             b'=' | b'>' => {} // keypad modes ignored
@@ -496,7 +510,8 @@ impl Screen {
             None => (s, ""),
         };
         match code {
-            "0" | "1" | "2" => self.title = rest.to_string(),
+            "0" | "2" => self.title = rest.to_string(),
+            "1" => self.icon_title = rest.to_string(),
             "7" => self.cwd = Some(parse_osc7(rest)),
             "8" => self.apply_osc8(rest),
             "52" => {} // clipboard: ignored for safety
@@ -607,8 +622,11 @@ impl Screen {
                 self.wrap_pending = false;
             }
             0x09 => {
-                let next = (self.cursor_col / 8 + 1) * 8;
-                self.cursor_col = next.min(self.cols - 1);
+                let mut c = self.cursor_col + 1;
+                while c < self.cols && !self.tab_stops.get(c).copied().unwrap_or(false) {
+                    c += 1;
+                }
+                self.cursor_col = c.min(self.cols - 1);
                 self.wrap_pending = false;
             }
             0x0a | 0x0b | 0x0c => self.line_feed(),
@@ -691,14 +709,24 @@ impl Screen {
         }
     }
 
-    /// Clear a cell, also blanking the partner cell of a wide character.
+    /// Blank cell used by erasures (BCE): current background, default fg, no attrs.
+    fn erased_cell(&self) -> Cell {
+        Cell {
+            ch: ' ',
+            fg: Color::Default,
+            bg: self.pen_bg,
+            attrs: 0,
+        }
+    }
+
+    /// Clear a cell, also blanking the partner cell of a wide character (BCE).
     fn blank_cell(&mut self, row: usize, col: usize) {
         if row >= self.rows || col >= self.cols {
             return;
         }
         self.break_wide_at(row, col);
         let idx = row * self.cols + col;
-        self.grid[idx] = Cell::blank();
+        self.grid[idx] = self.erased_cell();
         self.link_grid[idx] = 0;
     }
 
@@ -710,10 +738,10 @@ impl Screen {
         let idx = row * self.cols + col;
         let attrs = self.grid[idx].attrs;
         if attrs & WIDE != 0 && col + 1 < self.cols {
-            self.grid[idx + 1] = Cell::blank();
+            self.grid[idx + 1] = self.erased_cell();
             self.link_grid[idx + 1] = 0;
         } else if attrs & WIDE_CONT != 0 && col > 0 {
-            self.grid[idx - 1] = Cell::blank();
+            self.grid[idx - 1] = self.erased_cell();
             self.link_grid[idx - 1] = 0;
         }
     }
@@ -821,7 +849,7 @@ impl Screen {
                 }
             }
             for c in 0..self.cols {
-                self.grid[bottom * self.cols + c] = Cell::blank();
+                self.grid[bottom * self.cols + c] = self.erased_cell();
                 self.link_grid[bottom * self.cols + c] = 0;
             }
         }
@@ -848,7 +876,7 @@ impl Screen {
                 }
             }
             for c in 0..self.cols {
-                self.grid[top * self.cols + c] = Cell::blank();
+                self.grid[top * self.cols + c] = self.erased_cell();
                 self.link_grid[top * self.cols + c] = 0;
             }
         }
@@ -1105,11 +1133,25 @@ impl Screen {
                 self.wrap_pending = false;
             }
             b'd' => {
-                self.cursor_row = (p1(0) - 1).min(self.rows - 1);
+                let mut row = p1(0) - 1;
+                let maxr = if self.origin_mode {
+                    row += self.scroll_top;
+                    self.scroll_bottom
+                } else {
+                    self.rows - 1
+                };
+                self.cursor_row = row.min(maxr);
                 self.wrap_pending = false;
             }
             b'H' | b'f' => {
-                self.cursor_row = (p1(0) - 1).min(self.rows - 1);
+                let mut row = p1(0) - 1;
+                let maxr = if self.origin_mode {
+                    row += self.scroll_top;
+                    self.scroll_bottom
+                } else {
+                    self.rows - 1
+                };
+                self.cursor_row = row.min(maxr);
                 self.cursor_col = (p1(1) - 1).min(self.cols - 1);
                 self.wrap_pending = false;
             }
@@ -1156,7 +1198,7 @@ impl Screen {
                 if top < bottom {
                     self.scroll_top = top;
                     self.scroll_bottom = bottom;
-                    self.cursor_row = 0;
+                    self.cursor_row = if self.origin_mode { top } else { 0 };
                     self.cursor_col = 0;
                     self.wrap_pending = false;
                 }
@@ -1179,6 +1221,23 @@ impl Screen {
                 // DA1
                 self.responses
                     .extend_from_slice(b"\x1b[?62;1;6;2;18c");
+            }
+            b'g' => {
+                // TBC (ECMA-48/xterm): 0 = clear the tab stop at the cursor,
+                // 3 = clear all tab stops.
+                match p(0) {
+                    0 => {
+                        if self.cursor_col < self.tab_stops.len() {
+                            self.tab_stops[self.cursor_col] = false;
+                        }
+                    }
+                    3 => {
+                        for t in self.tab_stops.iter_mut() {
+                            *t = false;
+                        }
+                    }
+                    _ => {}
+                }
             }
             b'h' => {
                 for g in groups {
@@ -1212,6 +1271,7 @@ impl Screen {
         self.bracketed_paste = false;
         self.mouse_mode = 0;
         self.sync_output = false;
+        self.origin_mode = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.saved_cursor = None;
@@ -1228,9 +1288,23 @@ impl Screen {
                     self.wrap_pending = false;
                 }
             }
+            6 => {
+                // DECOM: origin mode; cursor moves home within the margins.
+                self.origin_mode = on;
+                self.cursor_row = if on { self.scroll_top } else { 0 };
+                self.cursor_col = 0;
+                self.wrap_pending = false;
+            }
             12 => {}
             25 => self.cursor_visible = on,
             47 => self.set_alt(on, false, false),
+            1048 => {
+                if on {
+                    self.save_cursor();
+                } else {
+                    self.restore_cursor();
+                }
+            }
             1047 => self.set_alt(on, false, true),
             1049 => self.set_alt(on, true, false),
             1000 => set_bit(&mut self.mouse_mode, 1, on),
@@ -1254,7 +1328,7 @@ impl Screen {
                 for r in row + 1..self.rows {
                     for c in 0..self.cols {
                         let idx = r * self.cols + c;
-                        self.grid[idx] = Cell::blank();
+                        self.grid[idx] = self.erased_cell();
                         self.link_grid[idx] = 0;
                     }
                 }
@@ -1263,7 +1337,7 @@ impl Screen {
                 for r in 0..row {
                     for c in 0..self.cols {
                         let idx = r * self.cols + c;
-                        self.grid[idx] = Cell::blank();
+                        self.grid[idx] = self.erased_cell();
                         self.link_grid[idx] = 0;
                     }
                 }
@@ -1272,8 +1346,9 @@ impl Screen {
                 }
             }
             2 => {
+                let ec = self.erased_cell();
                 for c in self.grid.iter_mut() {
-                    *c = Cell::blank();
+                    *c = ec;
                 }
                 for l in self.link_grid.iter_mut() {
                     *l = 0;
@@ -1325,7 +1400,7 @@ impl Screen {
         let here = row * self.cols + col;
         if self.grid[here].attrs & WIDE_CONT != 0 {
             self.break_wide_at(row, col);
-            self.grid[here] = Cell::blank();
+            self.grid[here] = self.erased_cell();
             self.link_grid[here] = 0;
         }
         for c in (col + n..self.cols).rev() {
@@ -1336,18 +1411,18 @@ impl Screen {
         }
         for c in col..col + n {
             let idx = row * self.cols + c;
-            self.grid[idx] = Cell::blank();
+            self.grid[idx] = self.erased_cell();
             self.link_grid[idx] = 0;
         }
         // Drop orphaned wide halves at the row edges after the shift.
         let last = row * self.cols + self.cols - 1;
         if self.grid[last].attrs & WIDE != 0 {
-            self.grid[last] = Cell::blank();
+            self.grid[last] = self.erased_cell();
             self.link_grid[last] = 0;
         }
         let first = row * self.cols;
         if self.grid[first].attrs & WIDE_CONT != 0 {
-            self.grid[first] = Cell::blank();
+            self.grid[first] = self.erased_cell();
             self.link_grid[first] = 0;
         }
         self.wrap_pending = false;
@@ -1369,7 +1444,7 @@ impl Screen {
         }
         for c in self.cols - n..self.cols {
             let idx = row * self.cols + c;
-            self.grid[idx] = Cell::blank();
+            self.grid[idx] = self.erased_cell();
             self.link_grid[idx] = 0;
         }
         self.wrap_pending = false;
@@ -1395,7 +1470,7 @@ impl Screen {
         for r in row..row + n {
             for c in 0..self.cols {
                 let idx = r * self.cols + c;
-                self.grid[idx] = Cell::blank();
+                self.grid[idx] = self.erased_cell();
                 self.link_grid[idx] = 0;
             }
         }
@@ -1423,7 +1498,7 @@ impl Screen {
         for r in self.scroll_bottom - n + 1..=self.scroll_bottom {
             for c in 0..self.cols {
                 let idx = r * self.cols + c;
-                self.grid[idx] = Cell::blank();
+                self.grid[idx] = self.erased_cell();
                 self.link_grid[idx] = 0;
             }
         }
@@ -1452,14 +1527,16 @@ impl Screen {
                 3 => self.pen_attrs |= ITALIC,
                 4 => {
                     if g.len() >= 2 {
-                        let style = g[1];
-                        if style == 0 {
+                        let sub = g[1];
+                        if sub == 0 {
                             self.pen_attrs &= !UNDERLINE;
                             self.pen_attrs = with_underline_style(self.pen_attrs, 0);
-                        } else if style <= 5 {
+                        } else if sub <= 5 {
+                            // SGR 4:x — 1 single, 2 double, 3 curly, 4 dotted, 5 dashed;
+                            // internal style codes are 0-based (0=single .. 4=dashed).
                             self.pen_attrs |= UNDERLINE;
                             self.pen_attrs =
-                                with_underline_style(self.pen_attrs, style as u8);
+                                with_underline_style(self.pen_attrs, (sub - 1) as u8);
                         }
                     } else {
                         self.pen_attrs |= UNDERLINE;
@@ -1470,7 +1547,11 @@ impl Screen {
                 7 => self.pen_attrs |= REVERSE,
                 8 => self.pen_attrs |= HIDDEN,
                 9 => self.pen_attrs |= STRIKETHROUGH,
-                21 => self.pen_attrs &= !BOLD,
+                21 => {
+                    // xterm: SGR 21 = doubly underlined.
+                    self.pen_attrs |= UNDERLINE;
+                    self.pen_attrs = with_underline_style(self.pen_attrs, 1);
+                }
                 22 => self.pen_attrs &= !(BOLD | DIM),
                 23 => self.pen_attrs &= !ITALIC,
                 24 => {
@@ -1533,6 +1614,7 @@ impl Screen {
         self.link_grid = new_links;
         self.cols = cols;
         self.rows = rows;
+        self.tab_stops = default_tabs(cols);
         self.cursor_row = self.cursor_row.min(rows - 1);
         self.cursor_col = self.cursor_col.min(cols - 1);
         self.scroll_top = 0;
@@ -1595,6 +1677,11 @@ impl Screen {
     pub fn take_osc133(&mut self) -> Vec<Osc133> {
         std::mem::take(&mut self.osc133_events)
     }
+    /// OSC 1 icon title (window title is `title()`).
+    pub fn icon_title(&self) -> &str {
+        &self.icon_title
+    }
+
     /// DECSCUSR cursor shape (0 block, 1 block, 2 steady block, 3 underline, 4 steady underline, 5 bar, 6 steady bar).
     pub fn cursor_shape(&self) -> u8 {
         self.cursor_shape
@@ -1701,6 +1788,8 @@ impl Screen {
         self.bracketed_paste = false;
         self.mouse_mode = 0;
         self.sync_output = false;
+        self.origin_mode = false;
+        self.tab_stops = default_tabs(self.cols);
         self.scrollback.clear();
         self.utf8_pending.clear();
         self.last_printed = None;
@@ -1709,6 +1798,10 @@ impl Screen {
         self.osc_buf.clear();
         self.csi_clear();
     }
+}
+
+fn default_tabs(cols: usize) -> Vec<bool> {
+    (0..cols).map(|c| c > 0 && c % 8 == 0).collect()
 }
 
 fn set_bit(mask: &mut u16, bit: u16, on: bool) {
@@ -1731,24 +1824,27 @@ fn parse_osc7(rest: &str) -> String {
 
 /// Parse `38`/`48` extended color starting at group `i`.
 /// Supports `;5;n`, `;2;r;g;b`, `:5:n`, `:2:r:g:b` and `:2:colorspace:r:g:b`.
+/// Values above 255 are clamped to 255; a non-color introducer (e.g. `38;9`)
+/// is ignored without consuming the next SGR parameter.
 /// Returns `(color, next_group_index)`.
 fn parse_extended_color(groups: &[Vec<u32>], i: usize) -> (Option<Color>, usize) {
+    let clamp = |v: u32| v.min(255) as u8;
     let g = &groups[i];
     if g.len() >= 3 {
         let mode = g[1];
         if mode == 5 {
-            return (Some(Color::Indexed(g[2] as u8)), i + 1);
+            return (Some(Color::Indexed(clamp(g[2]))), i + 1);
         }
         if mode == 2 {
             if g.len() >= 6 {
                 return (
-                    Some(Color::Rgb(g[3] as u8, g[4] as u8, g[5] as u8)),
+                    Some(Color::Rgb(clamp(g[3]), clamp(g[4]), clamp(g[5]))),
                     i + 1,
                 );
             }
             if g.len() >= 5 {
                 return (
-                    Some(Color::Rgb(g[2] as u8, g[3] as u8, g[4] as u8)),
+                    Some(Color::Rgb(clamp(g[2]), clamp(g[3]), clamp(g[4]))),
                     i + 1,
                 );
             }
@@ -1767,18 +1863,21 @@ fn parse_extended_color(groups: &[Vec<u32>], i: usize) -> (Option<Color>, usize)
             .copied()
             .unwrap_or(0);
         let next = (i + 3).min(groups.len());
-        return (Some(Color::Indexed(val as u8)), next);
+        return (Some(Color::Indexed(clamp(val))), next);
     }
     if mode == 2 {
         if i + 4 < groups.len() {
-            let r = groups[i + 2].first().copied().unwrap_or(0) as u8;
-            let gg = groups[i + 3].first().copied().unwrap_or(0) as u8;
-            let b = groups[i + 4].first().copied().unwrap_or(0) as u8;
-            return (Some(Color::Rgb(r, gg, b)), (i + 5).min(groups.len()));
+            let r = groups[i + 2].first().copied().unwrap_or(0);
+            let gg = groups[i + 3].first().copied().unwrap_or(0);
+            let b = groups[i + 4].first().copied().unwrap_or(0);
+            return (
+                Some(Color::Rgb(clamp(r), clamp(gg), clamp(b))),
+                (i + 5).min(groups.len()),
+            );
         }
         return (None, groups.len());
     }
-    (None, (i + 2).min(groups.len()))
+    (None, i + 1)
 }
 
 // ---------------------------------------------------------------- cold restore

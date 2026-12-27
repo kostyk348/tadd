@@ -6,8 +6,8 @@
 
 **A terminal daemon and infinite-canvas client: panes live on a 2D world, sessions behave like tmux on max, and AI agents drive it over MCP.**
 
-[![tests](https://img.shields.io/badge/tests-243%20passing-brightgreen)](#verified-by-running-it)
-[![version](https://img.shields.io/badge/version-0.5.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-255%20passing-brightgreen)](#verified-by-running-it)
+[![version](https://img.shields.io/badge/version-0.6.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
@@ -45,6 +45,14 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
   (`xclip` / `xsel` / `wl-copy`); row-damage rendering and a 150 ms overview throttle — live
   input→output latency median ≈ 40 ms, a 200×60 frame 5.0 ms full vs **0.12 ms** for a 1-cell
   change.
+* **Clickable links, sync frames, live selection (S5).** OSC 8 links are clickable — a click opens
+  the URI via `TADD_OPEN_CMD` (default `xdg-open`, never through a shell); mode 2026 (synchronized
+  output) is honoured by the daemon (no `frame` events until the program ends its update, while
+  `snapshot` stays current); mouse drag also selects cells on the **live** screen (`y` /
+  `Ctrl+Shift+C` copies); `taddctl links` and MCP `tadd_snapshot(links=true)` expose hyperlinks.
+  Parity fixes found by the Blood differential harness: `SGR 4:x` mapping, `SGR 21` double
+  underline, DEC 1048 save/restore cursor, DECOM `?6`, OSC 1 icon title, clamped `38/48` colours,
+  HTS/TBC tab stops, BCE (erase with background).
 * **AI-ready by design.** All state is machine-readable over a Unix socket (JSON-RPC): panes,
   geometry, focus, camera, broadcast set, screen snapshots, search, waits, **command blocks**. A
   bundled stdio **MCP server** (`tadd-mcp`, 15 tools) lets any agent inspect, type, run, wait,
@@ -66,6 +74,8 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
 | **Explain** — `e`: answer from `TADD_AI_CMD` in a scrollable overlay | **Fix** — `f` then `Enter`: the suggested command runs in the pane (`AIFIX-42`) |
 | ![underline](shots/s4-underline.png) | ![selection](shots/s4-scroll-select.png) |
 | **S4 parity** — `SGR 4:3` curly / `4:2` double underline, strike (`9`), cursor shapes | **Selection** — mouse drag in scroll view, `y` copies to the clipboard (`xclip -o`) |
+| ![link hover](shots/s5-link-hover.png) | ![live select](shots/s5-live-select.png) |
+| **S5 links** — OSC 8 hover highlight, click opens `TADD_OPEN_CMD` | **Live selection** — drag on the live screen, `y` copies (`LIVE-COPY`) |
 | ![rig theme](shots/s1-demo-rig.png) | ![rig canvas](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — amber monochrome + scanlines | **Live daemon, rig** — fish, htop, ls, log |
 
@@ -111,7 +121,8 @@ Prefix is **`Ctrl+B`** (tmux-style; the prefix itself is never sent to the shell
 | `?` | help overlay | `Esc` | cancel prefix |
 
 In scroll view: `j/k`, `PageUp/PageDown`, `g/G`, `q`/`Esc`/`Enter`; drag with the mouse to select
-cells, `y` (or `Ctrl+Shift+C`) copies the selection to the clipboard, `Esc` clears it. In search
+cells, `y` (or `Ctrl+Shift+C`) copies the selection to the clipboard, `Esc` clears it. The same
+drag-selection works on the live screen (outside scroll view). In search
 overlay: type, `Backspace`, `Enter` (search), `j/k` (select), `Enter` (jump), `Esc` (close).
 
 **Mouse:** click a pane to focus; drag its title bar to move; drag the right/bottom edge or corner
@@ -209,23 +220,24 @@ More in [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
 | Crate | Role | Tests |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8) | 82 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8, BCE, HTS/TBC, DECOM) | 85 |
 | [`crates/tadd-proto`](crates/tadd-proto) | JSON-RPC v3 wire types (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
-| [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence, block journal (OSC 133) | 13 |
+| [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence, block journal (OSC 133), mode-2026 deferral | 14 |
 | [`crates/taddctl`](crates/taddctl) | CLI client for every RPC method | — |
-| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, block journal/actions, selection+copy, cursor shapes, kitty keys, row damage | 105 |
-| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 15 tools | 42 |
+| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, block journal/actions, selection+copy (scroll+live), clickable links, cursor shapes, kitty keys, row damage | 112 |
+| [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 15 tools, snapshot links | 43 |
 
 Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (core + window), [`docs/S1.md`](docs/S1.md) (canvas),
 [`docs/S2.md`](docs/S2.md) (sessions max + MCP), [`docs/S3.md`](docs/S3.md) (blocks journal + AI
-actions), [`docs/S4.md`](docs/S4.md) (parity + speed), [`docs/PARITY.md`](docs/PARITY.md) (feature
-matrix vs kitty/wezterm/ghostty/tmux), [`docs/PERF-TADD.md`](docs/PERF-TADD.md) (measured numbers).
+actions), [`docs/S4.md`](docs/S4.md) (parity + speed), [`docs/S5.md`](docs/S5.md) (links, sync frames, live
+selection), [`docs/PARITY.md`](docs/PARITY.md) (feature matrix vs kitty/wezterm/ghostty/tmux),
+[`docs/PERF-TADD.md`](docs/PERF-TADD.md) (measured numbers).
 
 ## Verified by running it
 
 ```bash
-cargo test --workspace        # 243 tests, 0 failed; zero warnings
+cargo test --workspace        # 255 tests, 0 failed; zero warnings
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash session, echo, scrollback, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — splits, stty size, attention, exit code, stats, persistence
@@ -233,11 +245,13 @@ bash scripts/smoke_s2.sh      # SMOKE_S2 OK — broadcast, search, recipes, cold
 bash scripts/smoke_s3.sh      # SMOKE_S3 OK — OSC 133 blocks, exit codes, durations, fish/bash/zsh, fallback
 bash scripts/smoke_s4.sh      # SMOKE_S4 OK — SGR 4:x/9, DECSCUSR, kitty push/query/pop, OSC 8, vttest replay
 bash scripts/vttest_corpus.sh # VTTEST_CORPUS OK — real vttest 20251205 menus + replay corpus
+bash scripts/smoke_s5.sh      # SMOKE_S5 OK — OSC 8 links in frame/ctl/MCP, mode 2026 frame deferral
 bash scripts/test_mcp.sh      # MCP TEST OK — real daemon + tadd-mcp over stdio (15 tools)
 bash scripts/e2e_s1.sh        # E2E_S1 OK  — live window on DISPLAY=:0: prefix, split, fit, wheel
 bash scripts/e2e_s2.sh        # E2E_S2 OK  — live: scroll view, search jump, sync fan-out, bookmarks, undelete
 bash scripts/e2e_s3.sh        # E2E_S3 OK  — live: blocks list, card, explain, fix+Enter, rerun
 bash scripts/e2e_s4.sh        # E2E_S4 OK  — live: underline/strike, cursor shapes, kitty keys, drag-select + copy to clipboard
+bash scripts/e2e_s5.sh        # E2E_S5 OK  — live: clickable OSC 8 (fake opener log), live-screen drag-select + copy
 bash scripts/perf_latency.sh  # perf numbers: frame/damage render (release), live send-line→wait latency
 ```
 
@@ -254,7 +268,8 @@ bash scripts/perf_latency.sh  # perf numbers: frame/damage render (release), liv
 | **S2** | Broadcast, search, scroll view, bookmarks, undelete, recipes, cold restore, **MCP server** | ✅ done (v0.3.0) |
 | **S3** | Command-block journal via OSC 133 (cmd/cwd/exit/duration/output), Explain / Fix / Rerun via `TADD_AI_CMD`, MCP blocks tools | ✅ done (v0.4.0) |
 | **S4** | Parity: SGR 4:x/strike, DECSCUSR, kitty keyboard, OSC 8, ANSI IRM, vttest corpus, selection+copy, row-damage speed | ✅ done (v0.5.0) |
-| **S5** | OSC 8 clickable links, mode 2026 frame buffering, IME, kitty graphics/sixel, reflow, selection on the live screen | ⏳ next |
+| **S5** | Clickable OSC 8 links (`TADD_OPEN_CMD`), mode 2026 frame deferral in the daemon, live-screen drag selection + copy, `taddctl links`, MCP snapshot links | ✅ done (v0.6.0) |
+| **S6** | Reflow on resize, IME, kitty graphics/sixel, ligatures, week of dogfooding, memory/latency budgets, PTY fuzz corpus | ⏳ next |
 
 ## Honest limits
 
@@ -265,8 +280,10 @@ affects input only and is not persisted; **blocks need OSC 133 shell integration
 journal), the journal is in-memory only (not persisted), output capture is a simple screen/scrollback
 delta (capped 500 lines / 200 KB); explain/fix need `TADD_AI_CMD` and `f` runs the first line of the
 answer as-is; kitty keyboard maps the common flags (bit0/1/3; bit2 alternate keys is not
-implemented, shift-only printable keys stay legacy UTF-8); OSC 8 links are parsed but not clickable;
-mode 2026 is parsed only; selection works in scroll view only; no reflow/IME/sixel/kitty
+implemented, shift-only printable keys stay legacy UTF-8); clicking a link spawns `TADD_OPEN_CMD URI`
+with no URI validation (banner only on spawn failure); a program that sets mode 2026 and never
+clears it freezes its pane's frame events until it exits; selection is a rectangular cell range
+(no double-click/auto-scroll) and does not work in the overview (< 60 % zoom); no reflow/IME/sixel/kitty
 graphics/ligatures; `vttest` automation covers the menus listed in `docs/PARITY.md`; MCP calls block
 without a read timeout; Wayland path is untested (X11 verified). Full matrix: [`docs/PARITY.md`](docs/PARITY.md).
 

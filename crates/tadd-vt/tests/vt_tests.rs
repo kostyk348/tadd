@@ -34,10 +34,13 @@ fn sgr_attributes_and_off() {
     for a in [BOLD, DIM, ITALIC, UNDERLINE, BLINK, REVERSE, HIDDEN, STRIKETHROUGH] {
         assert_eq!(c.attrs & a, a, "attr {a:#x} missing");
     }
+    // xterm: SGR 21 is doubly underlined (not bold-off; 22 clears bold/dim).
     feed(&mut s, "\x1b[21mB");
     let b = s.cells()[1];
-    assert_eq!(b.attrs & BOLD, 0);
+    assert_eq!(b.attrs & BOLD, BOLD);
     assert_eq!(b.attrs & DIM, DIM);
+    assert_eq!(b.attrs & UNDERLINE, UNDERLINE);
+    assert_eq!(underline_style(b.attrs), 1);
     feed(&mut s, "\x1b[22;23;24;25;27;28;29mC");
     assert_eq!(s.cells()[2].attrs, 0);
 }
@@ -950,7 +953,8 @@ fn sgr_underline_styles() {
         "\x1b[4:1mA\x1b[4:2mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE\x1b[4mF",
     );
     let cells = s.cells();
-    let styles = [1u8, 2, 3, 4, 5, 0];
+    // SGR 4:1..4:5 -> internal style codes 0..4 (single..dashed); plain 4 -> single.
+    let styles = [0u8, 1, 2, 3, 4, 0];
     for (i, want) in styles.iter().enumerate() {
         let a = cells[i].attrs;
         assert_eq!(a & UNDERLINE, UNDERLINE, "cell {i} missing UNDERLINE");
@@ -961,11 +965,11 @@ fn sgr_underline_styles() {
     feed(&mut s, "\x1b[4:3mG\x1b[4:0mH\x1b[4:5mI\x1b[24mJ");
     let cells = s.cells();
     assert_eq!(cells[6].attrs & UNDERLINE, UNDERLINE);
-    assert_eq!(underline_style(cells[6].attrs), 3);
+    assert_eq!(underline_style(cells[6].attrs), 2);
     assert_eq!(cells[7].attrs & UNDERLINE, 0);
     assert_eq!(underline_style(cells[7].attrs), 0);
     assert_eq!(cells[8].attrs & UNDERLINE, UNDERLINE);
-    assert_eq!(underline_style(cells[8].attrs), 5);
+    assert_eq!(underline_style(cells[8].attrs), 4);
     assert_eq!(cells[9].attrs, 0);
     assert_eq!(with_underline_style(0, 2) & UNDERLINE_STYLE_MASK, 2 << 10);
     assert_eq!(underline_style(with_underline_style(0xffff, 7)), 7);
@@ -979,7 +983,7 @@ fn sgr_strike_on_off_separately_from_underline() {
     assert_eq!(cells[0].attrs & STRIKETHROUGH, STRIKETHROUGH);
     assert_eq!(cells[0].attrs & UNDERLINE, 0);
     assert_eq!(cells[1].attrs & STRIKETHROUGH, STRIKETHROUGH);
-    assert_eq!(underline_style(cells[1].attrs), 3);
+    assert_eq!(underline_style(cells[1].attrs), 2);
     assert_eq!(cells[2].attrs & STRIKETHROUGH, 0);
     assert_eq!(cells[2].attrs & UNDERLINE, UNDERLINE);
     assert!(cells[3].attrs == 0);

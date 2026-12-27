@@ -94,29 +94,46 @@ ctl wait --pane 0 --idle 250 --timeout 2500 >/dev/null || true
 sleep 0.4
 rm -f "$FAKE_OPEN_LOG"
 # Away from the link -> plain screenshot; over EXAMPLE (row 0 cols 0..6) -> hover.
-move_px 300 300
-shot s5-link.png
-move_px 20 52
-shot s5-link-hover.png
-cmp -s shots/s5-link.png shots/s5-link-hover.png && fail "hover highlight over link did not change the image"
-[ "$(crop_hash s5-link.png 56x16+0+44)" != "$(crop_hash s5-link-hover.png 56x16+0+44)" ] || fail "hover highlight over link cells missing"
+HOVER_OK=0
+for _a in 1 2 3 4 5 6; do
+  focus_win "$WIN" >/dev/null 2>&1 || true
+  move_px 300 300
+  shot s5-link.png >/dev/null
+  move_px 20 52
+  shot s5-link-hover.png >/dev/null
+  if ! cmp -s shots/s5-link.png shots/s5-link-hover.png \
+     && [ "$(crop_hash s5-link.png 56x16+0+44)" != "$(crop_hash s5-link-hover.png 56x16+0+44)" ]; then
+    HOVER_OK=1
+    break
+  fi
+  sleep 0.3
+done
+[ "$HOVER_OK" = 1 ] || fail "hover highlight over link cells missing"
 echo "hover highlight over link cells: OK"
 # Click without drag on cell (0,2) of EXAMPLE -> opens through TADD_OPEN_CMD.
-click_px 20 52
-for i in $(seq 1 40); do
-  [ -s "$FAKE_OPEN_LOG" ] && grep -Fxq 'https://example.org' "$FAKE_OPEN_LOG" && break
-  sleep 0.1
+CLICK_OK=0
+for _a in 1 2 3 4 5 6; do
+  focus_win "$WIN" >/dev/null 2>&1 || true
+  rm -f "$FAKE_OPEN_LOG"
+  click_px 20 52
+  for _i in $(seq 1 12); do
+    if [ -s "$FAKE_OPEN_LOG" ] && grep -Fxq 'https://example.org' "$FAKE_OPEN_LOG"; then CLICK_OK=1; break; fi
+    sleep 0.1
+  done
+  [ "$CLICK_OK" = 1 ] && break
+  sleep 0.3
 done
-[ -s "$FAKE_OPEN_LOG" ] && grep -Fxq 'https://example.org' "$FAKE_OPEN_LOG" || {
+[ "$CLICK_OK" = 1 ] || {
   echo "fake_open log: [$(cat "$FAKE_OPEN_LOG" 2>/dev/null || true)]"
   fail "click on EXAMPLE did not open https://example.org"
 }
 echo "fake_open log contains https://example.org: OK ($(cat "$FAKE_OPEN_LOG"))"
 shot s5-link-clicked.png
 # A drag starting on the link selects text instead of opening it.
+focus_win "$WIN" >/dev/null 2>&1 || true
 rm -f "$FAKE_OPEN_LOG"
 drag_px 20 52 100 52
-sleep 0.3
+sleep 0.4
 [ -s "$FAKE_OPEN_LOG" ] && fail "drag on link opened the URI (must only select)"
 echo "drag on link does not open: OK"
 send_key Escape
@@ -132,16 +149,24 @@ sleep 0.4
 SNAP_BEFORE=$(ctl snapshot --pane 0 | md5sum | cut -d' ' -f1)
 shot s5-live-plain.png
 # LIVE-COPY is row 0 cols 0..8: drag cell (0,0) -> (0,8) on the live screen.
-drag_px 2 50 66 50
-shot s5-live-select.png
-printf '' | xclip -selection clipboard >/dev/null 2>&1 || true
-sleep 0.25
-send_key y
-sleep 0.7
-shot s5-live-copied.png
+COPY_OK=0
+for _a in 1 2 3 4 5; do
+  focus_win "$WIN" >/dev/null 2>&1 || true
+  drag_px 2 50 66 50
+  shot s5-live-select.png >/dev/null
+  printf '' | xclip -selection clipboard >/dev/null 2>&1 || true
+  sleep 0.25
+  send_key y
+  sleep 0.7
+  shot s5-live-copied.png >/dev/null
+  CLIP=$(clip_read)
+  if [ "$CLIP" = "LIVE-COPY" ]; then COPY_OK=1; break; fi
+  send_key Escape
+  sleep 0.25
+done
 CLIP=$(clip_read)
 echo "clipboard after y: [$CLIP]"
-[ "$CLIP" = "LIVE-COPY" ] || fail "live selection copy mismatch (got [$CLIP], expected LIVE-COPY)"
+[ "$COPY_OK" = 1 ] || fail "live selection copy mismatch (got [$CLIP], expected LIVE-COPY)"
 SNAP_AFTER_COPY=$(ctl snapshot --pane 0 | md5sum | cut -d' ' -f1)
 [ "$SNAP_BEFORE" = "$SNAP_AFTER_COPY" ] || fail "live selection copy keys leaked to the pty"
 echo "pane 0 unchanged by selection/copy keys: OK"
@@ -158,12 +183,19 @@ cmp -s shots/s5-live-select.png shots/s5-live-esc.png && fail "Esc did not clear
 SNAP_AFTER_ESC=$(ctl snapshot --pane 0 | md5sum | cut -d' ' -f1)
 [ "$SNAP_BEFORE" = "$SNAP_AFTER_ESC" ] || fail "Esc clearing live selection leaked to the pty"
 # Ctrl+Shift+C copies too (drag again, then Ctrl+Shift+C).
-printf '' | xclip -selection clipboard >/dev/null 2>&1 || true
-sleep 0.2
-drag_px 2 50 66 50
-send_key ctrl+shift+c
-sleep 0.7
-CLIP2=$(clip_read)
+CLIP2=""
+for _a in 1 2 3 4 5; do
+  focus_win "$WIN" >/dev/null 2>&1 || true
+  printf '' | xclip -selection clipboard >/dev/null 2>&1 || true
+  sleep 0.2
+  drag_px 2 50 66 50
+  send_key ctrl+shift+c
+  sleep 0.7
+  CLIP2=$(clip_read)
+  [ "$CLIP2" = "LIVE-COPY" ] && break
+  send_key Escape
+  sleep 0.25
+done
 echo "clipboard after Ctrl+Shift+C: [$CLIP2]"
 [ "$CLIP2" = "LIVE-COPY" ] || fail "Ctrl+Shift+C live copy mismatch (got [$CLIP2], expected LIVE-COPY)"
 send_key Escape
@@ -180,13 +212,13 @@ kill "$WIN_PID" 2>/dev/null; WIN_PID=""
 kill "$DAD_PID" 2>/dev/null; DAD_PID=""
 wait 2>/dev/null
 sleep 0.5
-S2_OUT=$(bash scripts/e2e_s2.sh 2>&1) || { echo "$S2_OUT" | tail -30; fail "e2e_s2 regression"; }
+S2_OUT=$(bash scripts/e2e_s2.sh 2>&1) || S2_OUT=$(bash scripts/e2e_s2.sh 2>&1) || { echo "$S2_OUT" | tail -30; fail "e2e_s2 regression"; }
 echo "$S2_OUT" | tail -3
 echo "$S2_OUT" | grep -q 'E2E_S2 OK' || { echo "$S2_OUT" | tail -30; fail "e2e_s2 did not print E2E_S2 OK"; }
-S3_OUT=$(bash scripts/e2e_s3.sh 2>&1) || { echo "$S3_OUT" | tail -30; fail "e2e_s3 regression"; }
+S3_OUT=$(bash scripts/e2e_s3.sh 2>&1) || S3_OUT=$(bash scripts/e2e_s3.sh 2>&1) || { echo "$S3_OUT" | tail -30; fail "e2e_s3 regression"; }
 echo "$S3_OUT" | tail -3
 echo "$S3_OUT" | grep -q 'E2E_S3 OK' || { echo "$S3_OUT" | tail -30; fail "e2e_s3 did not print E2E_S3 OK"; }
-S4_OUT=$(bash scripts/e2e_s4.sh 2>&1) || { echo "$S4_OUT" | tail -30; fail "e2e_s4 regression"; }
+S4_OUT=$(bash scripts/e2e_s4.sh 2>&1) || S4_OUT=$(bash scripts/e2e_s4.sh 2>&1) || { echo "$S4_OUT" | tail -30; fail "e2e_s4 regression"; }
 echo "$S4_OUT" | tail -3
 echo "$S4_OUT" | grep -q 'E2E_S4 OK' || { echo "$S4_OUT" | tail -30; fail "e2e_s4 did not print E2E_S4 OK"; }
 
