@@ -1,6 +1,6 @@
 # PARITY — паритет ввода/вывода: kitty / wezterm / ghostty / tmux vs tadd
 
-Статус на S5 (v0.6.0). Легенда: ✅ — поддерживается (есть код и тест/живой
+Статус на S6 (v0.7.0). Легенда: ✅ — поддерживается (есть код и тест/живой
 прогон), ⚠️ — частично (указано что именно), ❌ — нет.
 
 Ориентиры сравнения — актуальные версии на момент S4: kitty 0.4x, wezterm
@@ -17,8 +17,8 @@
 | Mode 2026 (synchronized output) | ✅ VT + демон держит кадр: `frame` не публикуется, пока `sync_output()` активен, после снятия — один кадр; `snapshot`/`attach` актуальны (`crates/tadd/tests/s5_sync.rs`, `scripts/smoke_s5.sh`) | ✅ | ✅ | ✅ | ⚠️ частично (passthrough/буферизация зависит от версии) |
 | OSC 8 hyperlinks | ✅ парсинг (`hyperlink_at`/`hyperlink_spans`), `Frame.links`; клиент: подчёркивание, hover, клик → `TADD_OPEN_CMD`/`xdg-open` (`crates/tadterm/src/links.rs`, `scripts/e2e_s5.sh`); `taddctl links`, MCP `tadd_snapshot(links=true)`, корпус `04-osc8-links.vt` | ✅ | ✅ | ✅ | ⚠️ (ссылки в copy mode/подсветка, зависит от версии) |
 | OSC 52 clipboard | ❌ сознательно игнорируется (безопасность), тест `osc8_hyperlinks_*` проверяет отсутствие ответа; clipboard только через явное копирование в клиенте | ✅ (настраиваемо) | ✅ | ✅ | ✅ (`set-clipboard` / Ms) |
-| Reflow при resize | ❌ нет: `Screen::resize` обрезает/дополняет строки без переноса (см. комментарий в `resize`) | ✅ | ✅ | ✅ | ❌ |
-| IME (ввод композиции) | ❌ нет (winit-окно tadterm не включает IME) | ✅ | ✅ | ✅ | ⚠️ (IME обрабатывает внешний терминал, панели получают уже готовый ввод) |
+| Reflow при resize | ✅ primary-экран (S6): флаги переноса, склейка логических строк, повторная развёртка без разрыва широких символов, курсор по логической позиции (`tests/reflow_tests.rs`, `scripts/e2e_s6.sh`); alt-экран — clip/pad/сброс | ✅ | ✅ | ✅ | ❌ |
+| IME (ввод композиции) | ⚠️ базово (S6): `set_ime_allowed(true)`, `Ime::Commit` → PTY, `Ime::Preedit` → HUD-бейдж/строка; 6 юнит-тестов, живого ibus/fcitx на машине нет, `set_ime_cursor_area`/surrounding text не сделаны | ✅ | ✅ | ✅ | ⚠️ (IME обрабатывает внешний терминал, панели получают уже готовый ввод) |
 | Selection / clipboard в клиенте | ✅ scroll view (S4) и живой экран (S5): drag-выделение, `y`/`Ctrl+Shift+C`, `xclip`/`xsel`/`wl-copy` (`scripts/e2e_s4.sh`, `e2e_s5.sh`); прямоугольник клеток, без double-click/автоскролла | ✅ | ✅ | ✅ | ✅ (copy mode) |
 | Sixel / kitty graphics | ❌ DCS/APC payload игнорируется (`DcsIgnore` в `tadd-vt`) | ✅ kitty graphics (+Sixel) | ✅ Sixel + kitty + iTerm2 | ✅ Sixel + kitty graphics | ⚠️ passthrough (зависит от версии/`allow-passthrough`) |
 | Лигатуры шрифта | ❌ нет (клеточный рендер без шейпинга/лигатур) | ✅ (опционально) | ✅ (harfbuzz) | ✅ | ❌ |
@@ -28,14 +28,15 @@
 
 ## Что это значит для tadd
 
+- **Обновлено S6**: reflow на primary-экране ✅ (`reflow_tests.rs` 15 тестов, живьём `e2e_s6.sh` 80→40→100), IME базово ⚠️ (юнит-тесты + HUD); fuzz-корпус 200k байт и бюджеты (`budget_s6.sh`), догфуд (`DOGFOOD.md`).
 - **Обновлено S5**: mode 2026 и OSC 8 закрыты (демон держит кадр, клик открывает `TADD_OPEN_CMD`), выделение работает и на живом экране, паритет догнан по итогам sanguis-2 (BCE, HTS/TBC, DECOM, 1048, `SGR 4:x`/21, кламп цветов).
 - **Сильные стороны (S4 A)**: VT-атрибуты с полным набором стилей подчёркивания
   (`SGR 4:0..5`) и strike, DECSCUSR, kitty keyboard protocol (push/pop/set/query
   с ответом в PTY), OSC 8 (парсинг + `hyperlink_at`), плюс честный vttest-корпус
   (`scripts/vttest_corpus.sh`) и replay-корпус (`crates/tadd-vt/tests/corpus/`).
-- **Осознанные ограничения**: OSC 52 отключён ради безопасности; нет reflow,
-  IME, sixel/kitty graphics, лигатур; ссылки не валидируются (opener запускается как есть);
-  выделение — прямоугольник без double-click/автоскролла.
+- **Осознанные ограничения**: OSC 52 отключён ради безопасности; нет sixel/kitty graphics,
+  лигатур; IME — базовый (без живого input method); reflow — только primary-экран; ссылки не
+  валидируются (opener запускается как есть); выделение — прямоугольник без double-click/автоскролла.
 - **Регресс-страж**: `crates/tadd-vt/tests/vt_tests.rs` (`replay_corpus_*`),
   `scripts/vttest_corpus.sh` (vttest 20251205: меню, рамка cursor movements,
   SGR-страница по атрибутам клеток, VT102 insert/delete), `scripts/smoke_s4.sh`.

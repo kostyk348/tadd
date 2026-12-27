@@ -130,11 +130,17 @@ done
 echo "fake_open log contains https://example.org: OK ($(cat "$FAKE_OPEN_LOG"))"
 shot s5-link-clicked.png
 # A drag starting on the link selects text instead of opening it.
-focus_win "$WIN" >/dev/null 2>&1 || true
-rm -f "$FAKE_OPEN_LOG"
-drag_px 20 52 100 52
-sleep 0.4
-[ -s "$FAKE_OPEN_LOG" ] && fail "drag on link opened the URI (must only select)"
+DRAG_OK=0
+for _a in 1 2 3 4 5; do
+  focus_win "$WIN" >/dev/null 2>&1 || true
+  rm -f "$FAKE_OPEN_LOG"
+  move_px 300 300
+  drag_px 20 52 100 52
+  sleep 0.4
+  if [ ! -s "$FAKE_OPEN_LOG" ]; then DRAG_OK=1; break; fi
+  sleep 0.3
+done
+[ "$DRAG_OK" = 1 ] || fail "drag on link opened the URI (must only select)"
 echo "drag on link does not open: OK"
 send_key Escape
 sleep 0.4

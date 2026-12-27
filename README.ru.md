@@ -6,8 +6,8 @@
 
 **Демон-терминал и клиент-холст: панели живут на 2D-мире, сессии — как tmux на максималках, а AI-агенты управляют всем через MCP.**
 
-[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-255%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
-[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.6.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/%D1%82%D0%B5%D1%81%D1%82%D1%8B-283%20passing-brightgreen)](#%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BE-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA%D0%BE%D0%BC)
+[![version](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.7.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/%D0%BF%D0%BB%D0%B0%D1%82%D1%84%D0%BE%D1%80%D0%BC%D0%B0-Linux%20%C2%B7%20X11-lightgrey)](#%D1%81%D0%B1%D0%BE%D1%80%D0%BA%D0%B0-%D0%B8-%D0%B7%D0%B0%D0%BF%D1%83%D1%81%D0%BA)
@@ -53,6 +53,14 @@
   Исправления паритета, найденные дифференциальным харнессом на Blood: маппинг `SGR 4:x`, `SGR 21`
   double underline, DEC 1048 save/restore курсора, DECOM `?6`, OSC 1 icon title, кламп цветов
   `38/48`, таб-стопы HTS/TBC, BCE (стирание цветом фона).
+* **Reflow, IME, fuzz и догфуд (S6).** `Screen::resize` переразбивает primary-экран — строки
+  переноса склеиваются и заново разворачиваются под новую ширину (широкие символы не рвутся),
+  атрибуты/цвета/ссылки едут с клетками, курсор сохраняет логическую позицию (alt-экран — клип/pad).
+  Детерминированный fuzz-корпус (200 000 случайных байт чанками 1–17 + случайные resize; инварианты
+  держатся), бюджетный гейт `scripts/budget_s6.sh` (кадр 200×60 — 0.85 мс, damage строки — 0.38 мс,
+  канвас — 0.92 мс, reflow 641 строки — 4.0 мс), базовый IME (commit → панель, preedit → HUD;
+  юнит-тесты — живого input method на этой машине нет) и сценарный догфуд-прогон «рабочий день»
+  (`scripts/dogfood_s6.sh`, [`docs/DOGFOOD.md`](docs/DOGFOOD.md)).
 * **AI-ready по умолчанию.** Всё состояние машиночитаемо через Unix-сокет (JSON-RPC): панели,
   геометрия, фокус, камера, broadcast-набор, снимки экранов, поиск, ожидания, **блоки команд**.
   Встроенный stdio **MCP-сервер** (`tadd-mcp`, 15 инструментов) позволяет любому агенту смотреть,
@@ -77,6 +85,8 @@
 | **Паритет S4** — `SGR 4:3` curly / `4:2` double, strike (`9`), формы курсора | **Выделение** — drag в scroll view, `y` копирует в буфер (`xclip -o`) |
 | ![наведение на ссылку](shots/s5-link-hover.png) | ![выделение живьём](shots/s5-live-select.png) |
 | **Ссылки S5** — подсветка OSC 8, клик открывает `TADD_OPEN_CMD` | **Выделение живьём** — drag на живом экране, `y` копирует (`LIVE-COPY`) |
+| ![reflow 80](shots/s6-reflow-80.png) | ![reflow 40](shots/s6-reflow-40.png) |
+| **Reflow (S6)** — длинная перенесённая строка, 80 колонок | **Reflow** — `pane-resize` до 40 колонок: текст переразбит, ничего не потеряно (потом назад к 100) |
 | ![rig](shots/s1-demo-rig.png) | ![rig live](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — янтарный монохром + сканлайны | **Живой демон, rig** — fish, htop, ls, лог |
 
@@ -221,24 +231,26 @@ MCP-клиент с демоном:
 
 | Крейт | Роль | Тесты |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8, BCE, HTS/TBC, DECOM) | 85 |
-| [`crates/tadd-proto`](crates/tadd-proto) | типы провода JSON-RPC v3 (Frame, Snapshot, World, Camera, Stats, Recipe, Search …) | — |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500-парсер + клетки экрана (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8, BCE, HTS/TBC, DECOM, **reflow**, fuzz) | 104 |
+| [`crates/tadd-proto`](crates/tadd-proto) | типы провода JSON-RPC v4 (Frame с links/cursor_shape/kitty_flags, Snapshot, World, Blocks, Search …) + perf-тест | 1 |
 | [`crates/tadd`](crates/tadd) | демон: мир панелей, PTY-сессии, broadcast-фанаут, поиск, рецепты, undelete, статистика, персист, журнал блоков (OSC 133), mode-2026 заморозка кадра | 14 |
 | [`crates/taddctl`](crates/taddctl) | CLI для каждого RPC-метода | — |
-| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, журнал блоков/действия, выделение+копия (scroll+живой), кликабельные ссылки, формы курсора, kitty keys, row damage | 112 |
+| [`crates/tadterm`](crates/tadterm) | CPU-рендер холста (winit + softbuffer + ab_glyph), префикс, мышь, журнал блоков/действия, выделение+копия (scroll+живой), кликабельные ссылки, формы курсора, kitty keys, row damage, IME | 121 |
 | [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP-сервер, 15 инструментов, links в snapshot | 43 |
 
 Дизайн-доки: [`docs/CONCEPT.md`](docs/CONCEPT.md) (бесконечный холст + tmux-max + AI-ready),
 [`docs/S0.md`](docs/S0.md) (ядро + окно), [`docs/S1.md`](docs/S1.md) (холст),
 [`docs/S2.md`](docs/S2.md) (сессии max + MCP), [`docs/S3.md`](docs/S3.md) (журнал блоков + AI),
 [`docs/S4.md`](docs/S4.md) (паритет + скорость), [`docs/S5.md`](docs/S5.md) (ссылки, синхронный кадр,
-выделение живьём), [`docs/PARITY.md`](docs/PARITY.md) (матрица против kitty/wezterm/ghostty/tmux),
+выделение живьём), [`docs/S6.md`](docs/S6.md) (reflow, IME, fuzz, бюджеты, догфуд), [`docs/DOGFOOD.md`](docs/DOGFOOD.md)
+(рабочий день с таймингами и шероховатостями), [`docs/PARITY.md`](docs/PARITY.md) (матрица против
+kitty/wezterm/ghostty/tmux),
 [`docs/PERF-TADD.md`](docs/PERF-TADD.md) (замеры).
 
 ## Проверено запуском
 
 ```bash
-cargo test --workspace        # 255 тестов, 0 failed; ноль предупреждений
+cargo test --workspace        # 283 теста, 0 failed; ноль предупреждений
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash, echo, скроллбэк, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — split, stty size, attention, exit code, stats, персист
@@ -253,6 +265,10 @@ bash scripts/e2e_s2.sh        # E2E_S2 OK  — scroll view, поиск-прыж�
 bash scripts/e2e_s3.sh        # E2E_S3 OK  — блоки, карточка, explain, fix+Enter, rerun
 bash scripts/e2e_s4.sh        # E2E_S4 OK  — живой: underline/strike, формы курсора, kitty keys, drag-выделение + копия в буфер
 bash scripts/e2e_s5.sh        # E2E_S5 OK  — живой: клик по OSC 8 (fake opener log), выделение живьём + копия
+bash scripts/smoke_s6.sh      # SMOKE_S6 OK — reflow через pane-resize (80→20→80), fuzz_s6, бюджеты, smoke_s5
+bash scripts/budget_s6.sh     # BUDGETS OK — кадр 0.85 мс, damage строки 0.38 мс, канвас 0.92 мс, reflow 4.0 мс
+bash scripts/e2e_s6.sh        # E2E_S6 OK  — живой reflow 80→40→100 + IME юниты + регресс s2..s5
+bash scripts/dogfood_s6.sh    # DOGFOOD OK — 13-шаговый сценарий «рабочий день», 20 скриншотов, тайминги
 bash scripts/perf_latency.sh  # числа: frame/damage рендер (release), живая задержка send-line→wait
 ```
 
@@ -269,7 +285,8 @@ bash scripts/perf_latency.sh  # числа: frame/damage рендер (release),
 | **S3** | Журнал блоков команд через OSC 133 (cmd/cwd/exit/длительность/вывод), Explain / Fix / Rerun через `TADD_AI_CMD`, MCP-тулзы блоков | ✅ готово (v0.4.0) |
 | **S4** | Паритет: SGR 4:x/strike, DECSCUSR, kitty keyboard, OSC 8, ANSI IRM, vttest-корпус, выделение+копия, row-damage | ✅ готово (v0.5.0) |
 | **S5** | Кликабельные OSC 8 (`TADD_OPEN_CMD`), mode 2026 в демоне, выделение мышью живьём + копия, `taddctl links`, links в MCP | ✅ готово (v0.6.0) |
-| **S6** | Reflow при ресайзе, IME, kitty graphics/sixel, лигатуры, неделя догфуда, бюджеты памяти/латентности, PTY-fuzz | ⏳ дальше |
+| **S6** | Reflow при ресайзе (primary-экран), базовый IME, детерминированный fuzz-корпус, бюджетный гейт, догфуд, сброс выделений | ✅ готово (v0.7.0) |
+| **S7** | Лигатуры, sixel/kitty graphics, живой IME с настоящим input method, key-parity с `pkg/vt`, адаптер `tadd-vt → pkg/vt` (sanguis-4) | ⏳ дальше |
 
 ## Честные границы
 
@@ -283,7 +300,10 @@ OSC 133** (нет маркеров — нет журнала), журнал жи
 alternate keys не реализован, shift-only печатные клавиши идут legacy UTF-8); клик по ссылке
 запускает `TADD_OPEN_CMD URI` без валидации URI (баннер — только при ошибке spawn); программа,
 выставившая mode 2026 и не снявшая его, замораживает `frame`-события панели до выхода; выделение —
-прямоугольник клеток (без double-click/автоскролла) и не работает в overview (< 60 % зума); нет reflow/IME/sixel/kitty
+прямоугольник клеток (без double-click/автоскролла) и не работает в overview (< 60 % зума);
+reflow — только primary-экран (alt-экран при ресайзе сбрасывается/обрезается), копии в скроллбэке
+теряют OSC 8 ссылки и хвостовые пробелы; IME проверен только юнит-тестами (ibus/fcitx нет);
+лигатур/sixel/kitty graphics нет; нет reflow/IME/sixel/kitty
 graphics/лигатур; автотест vttest покрывает меню из `docs/PARITY.md`; MCP-вызовы блокирующие, без
 таймаута на чтение; Wayland не проверялся (проверен X11). Полная матрица: [`docs/PARITY.md`](docs/PARITY.md).
 

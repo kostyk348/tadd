@@ -1,5 +1,29 @@
 # CHANGELOG
 
+## 0.7.0 — S6: reflow при ресайзе, базовый IME, fuzz, бюджеты, догфуд
+
+* `tadd-vt`: **reflow в `Screen::resize`** — флаги продолжения строк (`line_cont` / `scrollback_cont`),
+  склейка логических строк (включая цепочку из скроллбэка), повторная развёртка под новую ширину
+  без разрыва широких символов, перенос `Cell` (fg/bg/attrs) и id OSC 8 вместе с клетками, пересчёт
+  курсора по логической позиции, уход/подъём строк в скроллбэк при смене rows; alt-экран — как
+  раньше (clip/pad, сброс); аксессоры `line_continuation()`/`scrollback_continuation()`;
+  исправлен pre-existing underflow в `delete_lines`. 15 тестов `reflow_tests.rs`.
+* `tadd-vt`: детерминированный fuzz-корпус `tests/fuzz_s6.rs` (xorshift-сиды; 200 000 случайных
+  байт чанками 1–17 + 4000 валидных последовательностей + tiny-экраны; инварианты; ~0.45 с в debug);
+  `tests/perf_reflow.rs`.
+* `tadterm`: **базовый IME** — `window.set_ime_allowed(true)`, `Ime::Commit(text)` → байты в
+  фокусную панель (`input` RPC; в открытом поиске — в запрос), `Ime::Preedit` → строка/HUD-бейдж
+  `IME` без вставки в PTY; чистая машина `ime.rs` (6 юнит-тестов). Сброс live-selection и
+  scroll-view selection при изменении геометрии панели/окна/камеры (`geometry_changes`).
+* Скрипты: `scripts/budget_s6.sh` (`BUDGETS OK`: frame 200×60 = 0.85 мс, damage строки = 0.38 мс,
+  canvas 1200×800 = 0.92 мс, reflow 641 строки = 4.0 мс, память экрана+скроллбэка ≈ 2.2 MiB),
+  `scripts/smoke_s6.sh` (`SMOKE_S6 OK`), `scripts/e2e_s6.sh` (`E2E_S6 OK`), `scripts/dogfood_s6.sh`
+  (`DOGFOOD OK`, 13-шаговый «рабочий день», 20 скриншотов), `shots/s6-*.png`.
+* Доки: `docs/S6.md`, `docs/DOGFOOD.md` (тайминги и 10 честных шероховатостей), `docs/PERF-TADD.md`
+  (раздел S6), `docs/PARITY.md` (reflow ✅ primary, IME ⚠️ базово).
+* Всего 283 теста (vt 104, tadd 14, proto 1, tadterm 121, mcp 43); `SMOKE_S6 OK`, `E2E_S6 OK`,
+  `DOGFOOD OK`, `BUDGETS OK`, `SMOKE_S5 OK`, `MCP TEST OK`.
+
 ## 0.6.0 — S5: ссылки, синхронный кадр, выделение живьём
 
 * `tadd` (демон): mode 2026 (synchronized output) — пока `sync_output()` активен, событие `frame`
