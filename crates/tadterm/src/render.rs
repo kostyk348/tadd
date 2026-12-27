@@ -866,6 +866,7 @@ mod tests {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq: 0,
             scrollback_len: 0,
             cells: (0..8)
@@ -945,6 +946,7 @@ mod tests {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq: 0,
             scrollback_len: 0,
             cells,
@@ -1141,6 +1143,7 @@ mod tests {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq: 1,
             scrollback_len: 0,
             cells: (0..(cols as usize * rows as usize))

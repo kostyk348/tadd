@@ -43,6 +43,7 @@ fn big_frame(cols: u16, rows: u16) -> Frame {
         bracketed_paste: false,
         cursor_shape: 0,
         kitty_flags: 0,
+        links: Vec::new(),
         seq: 1,
         scrollback_len: 0,
         cells,
@@ -148,6 +149,8 @@ fn perf_canvas_render_median() {
         card: None,
         ai: None,
         status: None,
+        live_sel: None,
+        hover_link: None,
     };
     let n = 9;
     // Warm caches (bodies rendered once).

@@ -315,10 +315,105 @@ impl CopyView {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq,
             scrollback_len: 0,
             cells,
         }
+    }
+}
+
+/// Rectangular selection on a pane's LIVE screen in pane-local cell
+/// coordinates `(row, col)`. Both anchor and head are inclusive corners;
+/// `bounds` normalizes them into a rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveSelection {
+    pub pane: u32,
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
+}
+
+impl LiveSelection {
+    pub fn new(pane: u32, row: usize, col: usize) -> LiveSelection {
+        LiveSelection { pane, anchor: (row, col), head: (row, col) }
+    }
+
+    pub fn update(&mut self, row: usize, col: usize) {
+        self.head = (row, col);
+    }
+
+    /// Normalized inclusive rectangle `(r0, c0, r1, c1)`.
+    pub fn rect(&self) -> (usize, usize, usize, usize) {
+        let (ar, ac) = self.anchor;
+        let (hr, hc) = self.head;
+        (ar.min(hr), ac.min(hc), ar.max(hr), ac.max(hc))
+    }
+
+    /// Whether cell `(row, col)` lies inside the rectangle.
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        let (r0, c0, r1, c1) = self.rect();
+        row >= r0 && row <= r1 && col >= c0 && col <= c1
+    }
+
+    /// Half-open column span `(col0, col1)` on rectangle row `row`, clipped to
+    /// `cols`; `None` when `row` is outside the rectangle.
+    pub fn row_cols(&self, row: usize, cols: usize) -> Option<(usize, usize)> {
+        let (r0, c0, r1, c1) = self.rect();
+        if row < r0 || row > r1 || cols == 0 {
+            return None;
+        }
+        let lo = c0.min(cols);
+        let hi = (c1 + 1).min(cols);
+        if lo >= hi {
+            None
+        } else {
+            Some((lo, hi))
+        }
+    }
+
+    /// Highlight marks over the full live frame (selection color `color`).
+    pub fn row_marks(&self, color: u32, rows: usize, cols: usize) -> Vec<RowMark> {
+        let mut out = Vec::new();
+        let (r0, _, r1, _) = self.rect();
+        if rows == 0 || cols == 0 || r0 >= rows {
+            return out;
+        }
+        for r in r0..=r1.min(rows - 1) {
+            if let Some((col0, col1)) = self.row_cols(r, cols) {
+                out.push(RowMark { row: r, col0, col1, color });
+            }
+        }
+        out
+    }
+
+    /// Plain text of the rectangle from `frame`: each row's cells in the
+    /// selected column span (wide continuations skipped), trailing blanks
+    /// trimmed, rows joined with `\n`.
+    pub fn selected_text(&self, frame: &Frame) -> String {
+        let rows = frame.rows as usize;
+        let cols = frame.cols as usize;
+        let (r0, c0, r1, c1) = self.rect();
+        if rows == 0 || cols == 0 || r0 >= rows || c0 >= cols {
+            return String::new();
+        }
+        let r1 = r1.min(rows - 1);
+        let c1 = c1.min(cols - 1);
+        let mut out = String::new();
+        for r in r0..=r1 {
+            let mut line = String::new();
+            for c in c0..=c1 {
+                if let Some(cell) = frame.cells.get(r * cols + c) {
+                    if cell.a & tadd_vt::attrs::WIDE_CONT == 0 {
+                        line.push_str(&cell.ch);
+                    }
+                }
+            }
+            if r > r0 {
+                out.push('\n');
+            }
+            out.push_str(line.trim_end());
+        }
+        out
     }
 }
 
@@ -551,6 +646,7 @@ mod tests {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq: 1,
             scrollback_len: 10,
             cells,
@@ -957,5 +1053,73 @@ mod tests {
         // One bookmark cycles onto itself.
         let one = vec![bm("b1", 1.0)];
         assert_eq!(cycle_bookmark(&one, 0).map(|(i, b)| (i, b.name.as_str())), Some((0, "b1")));
+    }
+
+    // ---- live-screen rectangular selection
+
+    fn grid_frame(rows: u16, cols: u16, lines: &[&str]) -> Frame {
+        let mut cells = Vec::new();
+        for r in 0..rows as usize {
+            let line: Vec<char> = lines.get(r).map(|s| s.chars().collect()).unwrap_or_default();
+            for c in 0..cols as usize {
+                cells.push(cell(&line.get(c).map(|ch| ch.to_string()).unwrap_or_else(|| " ".into())));
+            }
+        }
+        let mut f = frame_of(7, cols, rows);
+        f.cells = cells;
+        f.links.clear();
+        f
+    }
+
+    #[test]
+    fn live_selection_geometry_normalizes_and_contains() {
+        let mut s = LiveSelection::new(3, 5, 8);
+        assert_eq!(s.pane, 3);
+        assert_eq!(s.rect(), (5, 8, 5, 8));
+        assert!(s.contains(5, 8));
+        assert!(!s.contains(5, 7));
+        // Drag up-left: rectangle normalizes, anchor/head unchanged.
+        s.update(2, 4);
+        assert_eq!(s.anchor, (5, 8));
+        assert_eq!(s.head, (2, 4));
+        assert_eq!(s.rect(), (2, 4, 5, 8));
+        assert!(s.contains(3, 6));
+        assert!(s.contains(2, 4) && s.contains(5, 8));
+        assert!(!s.contains(1, 4) && !s.contains(5, 9));
+        // Row spans (half-open, clipped to frame width).
+        assert_eq!(s.row_cols(1, 20), None);
+        assert_eq!(s.row_cols(2, 20), Some((4, 9)));
+        assert_eq!(s.row_cols(5, 20), Some((4, 9)));
+        assert_eq!(s.row_cols(4, 6), Some((4, 6)));
+        assert_eq!(s.row_cols(4, 4), None);
+        // Marks cover every row of the rectangle clipped to frame rows.
+        let marks = s.row_marks(0xffb000, 4, 10);
+        assert_eq!(marks.len(), 2);
+        assert_eq!((marks[0].row, marks[0].col0, marks[0].col1), (2, 4, 9));
+        assert_eq!((marks[1].row, marks[1].col0, marks[1].col1), (3, 4, 9));
+        assert!(s.row_marks(0xffb000, 2, 10).is_empty());
+    }
+
+    #[test]
+    fn live_selection_text_is_a_rectangle_of_the_current_frame() {
+        let f = grid_frame(4, 10, &["LIVE-COPY ", "abcdefghij", "0123456789", "xyz       "]);
+        // Single word row 0 cols 0..=8.
+        let mut s = LiveSelection::new(7, 0, 0);
+        s.update(0, 8);
+        assert_eq!(s.selected_text(&f), "LIVE-COPY");
+        // Rectangle rows 1..=2 cols 2..=4 (head dragged up-left).
+        let mut r = LiveSelection::new(7, 2, 4);
+        r.update(1, 2);
+        assert_eq!(r.selected_text(&f), "cde\n234");
+        // Trailing blanks trimmed per row; leading/global columns preserved.
+        let mut t = LiveSelection::new(7, 3, 0);
+        t.update(3, 4);
+        assert_eq!(t.selected_text(&f), "xyz");
+        // Out-of-frame selection yields an empty string, clipped one clamps.
+        let far = LiveSelection::new(7, 40, 2);
+        assert_eq!(far.selected_text(&f), "");
+        let mut clip = LiveSelection::new(7, 0, 8);
+        clip.update(1, 30);
+        assert_eq!(clip.selected_text(&f), "Y\nij");
     }
 }

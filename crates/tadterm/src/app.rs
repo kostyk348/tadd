@@ -22,7 +22,10 @@ use crate::blocks::{
 };
 use crate::canvas::{render_canvas_into, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
-use crate::copyview::{cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, SearchOverlay};
+use crate::copyview::{
+    cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, LiveSelection,
+    SearchOverlay,
+};
 use crate::font::Font;
 use crate::keys::{encode_key_ex, is_prefix_key, prefix_command, PrefixCmd, KITTY_REPORT_EVENTS};
 use crate::layout::{
@@ -77,6 +80,9 @@ enum DragKind {
     Pan,
     /// S4: drag selection in the scroll/copy view.
     Select,
+    /// S5: press on a pane body; becomes a live-screen rectangular selection
+    /// when the mouse moves, or a link click on release without drag.
+    LiveSelect { pane: u32, row: usize, col: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +126,10 @@ pub struct Model {
     ai: Option<AiOverlay>,
     /// S3: next AI request id.
     next_ai_id: u64,
+    /// S5: rectangular selection on one pane's live screen.
+    live_sel: Option<LiveSelection>,
+    /// S5: last computed hovered hyperlink cell (pane, row, col).
+    hover_link: Option<(u32, usize, usize)>,
 }
 
 impl Model {
@@ -174,6 +184,10 @@ impl Model {
     }
 
     fn focus_pane_local(&mut self, id: u32) {
+        if self.world.focus != Some(id) {
+            // S5: focus change drops any live-screen selection.
+            self.live_sel = None;
+        }
         if let Some(p) = self.world.panes.iter_mut().find(|p| p.id == id) {
             p.attention = false;
         }
@@ -300,6 +314,8 @@ impl App {
             card: None,
             ai: None,
             next_ai_id: 1,
+            live_sel: None,
+            hover_link: None,
         };
         App {
             model,
@@ -334,6 +350,7 @@ impl App {
         let t0 = Instant::now();
         let phase = (self.blink_start.elapsed().as_millis() as u64 / BLINK_MS) % 2 == 0;
         self.cache.blink_on = phase;
+        let hover_link = self.model.hover_link;
         let (w, h) = {
             let state = CanvasState {
                 world: &self.model.world,
@@ -352,6 +369,8 @@ impl App {
                 card: self.model.card.as_ref(),
                 ai: self.model.ai.as_ref(),
                 status: self.model.status_text(),
+                live_sel: self.model.live_sel.as_ref(),
+                hover_link,
             };
             render_canvas_into(&mut self.cache, &state, fw, fh, &mut self.pixels)
         };
@@ -381,12 +400,22 @@ impl App {
             ClientMsg::Layout(w) => {
                 let (vw, vh) = self.window_size();
                 let server_cam = w.camera;
+                let focus_changed = self.model.world.focus != w.focus;
                 self.model.world = w;
+                if focus_changed {
+                    // S5: a focus change resets the live-screen selection.
+                    self.model.live_sel = None;
+                }
                 let ids: Vec<u32> = self.model.world.panes.iter().map(|p| p.id).collect();
                 self.model.frames.retain(|id, _| ids.contains(id));
                 if let Some(cv) = &self.model.scroll {
                     if !ids.contains(&cv.pane) {
                         self.model.scroll = None;
+                    }
+                }
+                if let Some(sel) = &self.model.live_sel {
+                    if !ids.contains(&sel.pane) {
+                        self.model.live_sel = None;
                     }
                 }
                 // Accept the server camera only when not dragging and no unsent
@@ -464,6 +493,8 @@ impl App {
     /// `prefix [` — enter copy/scroll view of `pane` from `snapshot(pane, true)`.
     /// Without a client (demo), fall back to the cached frame (no scrollback).
     fn enter_scroll(&mut self, pane: u32) {
+        // S5: scroll view takes over the pane; live selection is not valid there.
+        self.model.live_sel = None;
         if self.client.is_some() {
             let snap = match self.client.as_ref().map(|c| c.snapshot(pane, true)) {
                 Some(Ok(s)) => s,
@@ -1158,6 +1189,31 @@ impl App {
             }
             return;
         }
+        // S5: live-screen selection: `y` / `Ctrl+Shift+C` copy, `Esc` clears.
+        if self.model.live_sel.is_some() {
+            let is_esc = matches!(event.logical_key, Key::Named(NamedKey::Escape));
+            let is_y = !ctrl
+                && !alt
+                && !shift
+                && matches!(&event.logical_key, Key::Character(s) if s == "y");
+            let is_copy = ctrl
+                && shift
+                && matches!(&event.logical_key, Key::Character(s) if s == "c" || s == "C");
+            if is_esc {
+                self.model.live_sel = None;
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+            if is_y || is_copy {
+                self.copy_live_selection();
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+        }
         if self.model.prefix_pending {
             // Pure modifier presses (Shift for `?`, AltGraph for `[` on some
             // layouts) are not the command key: keep the prefix pending.
@@ -1197,6 +1253,101 @@ impl App {
             }
         }
         let _ = event_loop;
+    }
+
+    /// S5: pane-local cell under screen pixel `(x, y)` when it is inside the
+    /// pane body (not title/edge), `None` outside.
+    fn body_cell_at(&self, pane_id: u32, x: f64, y: f64, w: u32, h: u32) -> Option<(usize, usize)> {
+        let p = self.model.pane(pane_id)?;
+        let view = self.model.view(w, h);
+        let body = view.pane_body_rect(p);
+        if !body.contains(x as f32, y as f32) {
+            return None;
+        }
+        let cpx = view.cpx().max(1) as i32;
+        let cpy = view.cpy().max(1) as i32;
+        let col = ((x as i32 - body.x) / cpx).max(0) as usize;
+        let row = ((y as i32 - body.y) / cpy).max(0) as usize;
+        Some((row, col))
+    }
+
+    /// S5: pane-local cell clamped into the pane body (drag may leave it).
+    fn live_cell_clamped(
+        &self,
+        pane_id: u32,
+        x: f64,
+        y: f64,
+        w: u32,
+        h: u32,
+    ) -> Option<(usize, usize)> {
+        let p = self.model.pane(pane_id)?;
+        let view = self.model.view(w, h);
+        let body = view.pane_body_rect(p);
+        let cpx = view.cpx().max(1) as i32;
+        let cpy = view.cpy().max(1) as i32;
+        let ix = (x as i32 - body.x).clamp(0, (body.w - 1).max(0));
+        let iy = (y as i32 - body.y).clamp(0, (body.h - 1).max(0));
+        let col = ((ix / cpx) as usize).min(p.cols.saturating_sub(1) as usize);
+        let row = ((iy / cpy) as usize).min(p.rows.saturating_sub(1) as usize);
+        Some((row, col))
+    }
+
+    /// S5: hyperlink cell under the cursor (hover highlight input).
+    fn hover_link_at(&self, w: u32, h: u32) -> Option<(u32, usize, usize)> {
+        if self.model.drag.is_some()
+            || self.model.scroll.is_some()
+            || self.model.search.is_some()
+            || self.model.ai.is_some()
+            || self.model.card.is_some()
+            || self.model.blocks.is_some()
+            || self.model.help
+        {
+            return None;
+        }
+        let (cx, cy) = self.model.cursor;
+        let view = self.model.view(w, h);
+        let panes = effective_panes(&self.model.world, self.model.preview);
+        let Hit::Body(id) = hit_test(&view, &panes, self.model.world.focus, cx as f32, cy as f32)
+        else {
+            return None;
+        };
+        let (row, col) = self.body_cell_at(id, cx, cy, w, h)?;
+        let frame = self.model.frames.get(&id)?;
+        if crate::links::link_at(frame, row, col).is_some() {
+            Some((id, row, col))
+        } else {
+            None
+        }
+    }
+
+    /// S5: run the external opener for a hyperlink URI; spawn errors go to the
+    /// bottom-left status banner.
+    fn open_uri(&mut self, uri: &str) {
+        if let Err(e) = crate::links::spawn_open(uri) {
+            self.model.set_status(e);
+        }
+    }
+
+    /// S5: copy the live-screen selection from the pane's current frame.
+    fn copy_live_selection(&mut self) {
+        let Some(sel) = self.model.live_sel else { return };
+        let Some(frame) = self.model.frames.get(&sel.pane) else {
+            self.model.set_status("copy: no frame for pane");
+            return;
+        };
+        let text = sel.selected_text(frame);
+        if text.is_empty() {
+            self.model.set_status("copy: empty selection");
+            return;
+        }
+        match crate::clipboard::copy_to_clipboard(&text) {
+            Ok(tool) => self.model.set_status(format!(
+                "copied {} chars via {}",
+                text.chars().count(),
+                tool
+            )),
+            Err(e) => self.model.set_status(e),
+        }
     }
 
     /// Viewport cell `(row, col)` of the scroll view under screen pixel
@@ -1264,6 +1415,19 @@ impl App {
         if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
             eprintln!("mousedbg: press at {:.1},{:.1} hit={:?} cpx={} cpy={} cam={:?}", cx, cy, hit, view.cpx(), view.cpy(), view.cam);
         }
+        // S5: a click outside the live-screen selection clears it.
+        if let Some(sel) = self.model.live_sel {
+            let inside = match hit {
+                Hit::Body(id) if id == sel.pane => self
+                    .body_cell_at(id, cx, cy, w, h)
+                    .map(|(r, c)| sel.contains(r, c))
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if !inside {
+                self.model.live_sel = None;
+            }
+        }
         let now = Instant::now();
         match hit {
             Hit::Hud => {}
@@ -1306,6 +1470,17 @@ impl App {
                     self.model.focus_pane_local(id);
                 } else {
                     self.model.focus_pane_local(id);
+                }
+                // S5: press on the live screen may become a drag selection or,
+                // without drag, a link click (decided on release).
+                if !view.is_overview() && self.model.frames.contains_key(&id) {
+                    if let Some((row, col)) = self.body_cell_at(id, cx, cy, w, h) {
+                        self.model.drag = Some(Drag {
+                            kind: DragKind::LiveSelect { pane: id, row, col },
+                            start_px: (cx, cy),
+                            start_cam: self.model.camera,
+                        });
+                    }
                 }
             }
             Hit::EdgeRight(id) | Hit::EdgeBottom(id) | Hit::Corner(id) => {
@@ -1385,6 +1560,23 @@ impl App {
                     eprintln!("mousedbg: release select");
                 }
             }
+            DragKind::LiveSelect { pane, row, col } => {
+                let (sx, sy) = drag.start_px;
+                let (cx, cy) = self.model.cursor;
+                let moved = (cx - sx).abs() > 3.0 || (cy - sy).abs() > 3.0;
+                if !moved {
+                    // S5: click without drag on a hyperlink cell opens its URI.
+                    let uri = self
+                        .model
+                        .frames
+                        .get(&pane)
+                        .and_then(|f| crate::links::link_at(f, row, col))
+                        .map(|s| s.to_string());
+                    if let Some(uri) = uri {
+                        self.open_uri(&uri);
+                    }
+                }
+            }
             DragKind::Pan => {
                 if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
                     eprintln!("mousedbg: release pan");
@@ -1409,6 +1601,14 @@ impl App {
     fn on_cursor_moved(&mut self, x: f64, y: f64) {
         self.model.cursor = (x, y);
         let (w, h) = self.window_size();
+        // S5: update the hovered hyperlink cell; redraw only when it changes.
+        let hv = self.hover_link_at(w, h);
+        if hv != self.model.hover_link {
+            self.model.hover_link = hv;
+            if let Some(st) = &self.win {
+                st.window.request_redraw();
+            }
+        }
         let Some(drag) = self.model.drag else { return };
         let (start_x, start_y) = drag.start_px;
         let view = self.model.view(w, h);
@@ -1422,6 +1622,7 @@ impl App {
                 DragKind::Resize { .. } => "resize",
                 DragKind::Pan => "pan",
                 DragKind::Select => "select",
+                DragKind::LiveSelect { .. } => "live-select",
             };
             eprintln!("mousedbg: move x={:.1} y={:.1} start=({:.1},{:.1}) dx={:.2} dy={:.2} kind={}", x, y, start_x, start_y, dx, dy, k);
         }
@@ -1451,6 +1652,30 @@ impl App {
                 if let Some((row, col)) = self.scroll_cell_at(x, y, w, h, true) {
                     if let Some(cv) = self.model.scroll.as_mut() {
                         cv.update_selection(row, col);
+                    }
+                }
+            }
+            DragKind::LiveSelect { pane, row, col } => {
+                // S5: past a small drag threshold, select a rectangle on the
+                // pane's live screen; below it the gesture stays a click.
+                if (x - start_x).abs() > 3.0 || (y - start_y).abs() > 3.0 {
+                    if let Some((r, c)) = self.live_cell_clamped(*pane, x, y, w, h) {
+                        let same = self
+                            .model
+                            .live_sel
+                            .map(|s| s.pane == *pane)
+                            .unwrap_or(false);
+                        if same {
+                            if let Some(sel) = self.model.live_sel.as_mut() {
+                                sel.update(r, c);
+                            }
+                        } else {
+                            self.model.live_sel = Some(LiveSelection {
+                                pane: *pane,
+                                anchor: (*row, *col),
+                                head: (r, c),
+                            });
+                        }
                     }
                 }
             }

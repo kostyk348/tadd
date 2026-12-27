@@ -277,6 +277,10 @@ pub struct CanvasState<'a> {
     pub ai: Option<&'a AiOverlay>,
     /// S2: transient status text (bookmark name, errors), bottom-left.
     pub status: Option<&'a str>,
+    /// S5: rectangular selection on a pane's live screen.
+    pub live_sel: Option<&'a crate::copyview::LiveSelection>,
+    /// S5: `(pane, row, col)` cell under the cursor when it is a hyperlink.
+    pub hover_link: Option<(u32, usize, usize)>,
 }
 
 fn fill(buf: &mut [u32], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
@@ -357,6 +361,40 @@ fn draw_text(
         pen += font.cell_w as i32;
     }
     pen
+}
+
+/// Blend `alpha` of `color` into every pixel of a rectangle, clipped to the
+/// window and to `clip` (used for live-screen selection/hover overlays).
+#[allow(clippy::too_many_arguments)]
+fn blend_rect(
+    buf: &mut [u32],
+    w: u32,
+    h: u32,
+    x: i32,
+    y: i32,
+    rw: i32,
+    rh: i32,
+    clip: Rect,
+    color: u32,
+    alpha: f32,
+) {
+    if rw <= 0 || rh <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let x0 = x.max(clip.x).max(0);
+    let y0 = y.max(clip.y).max(0);
+    let x1 = (x + rw).min(clip.right()).min(w as i32);
+    let y1 = (y + rh).min(clip.bottom()).min(h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for yy in y0..y1 {
+        let row = (yy as u32 * w) as usize;
+        for xx in x0..x1 {
+            let i = row + xx as usize;
+            buf[i] = mix(buf[i], color, alpha);
+        }
+    }
 }
 
 fn blit_clipped(
@@ -666,6 +704,90 @@ pub fn render_canvas_into(
                 let fpx = view.font_px();
                 let body = cache.body_image(frame, cpx, cpy, fpx, is_focus, theme);
                 blit_clipped(&mut buf, w, h, body, body_r.x, body_r.y, body_r);
+                // S5: live-screen rectangular selection highlight.
+                if let Some(sel) = st.live_sel {
+                    if sel.pane == p.id {
+                        for mark in sel.row_marks(
+                            amber,
+                            frame.rows as usize,
+                            frame.cols as usize,
+                        ) {
+                            let sx = body_r.x + mark.col0 as i32 * cpx as i32;
+                            let sy = body_r.y + mark.row as i32 * cpy as i32;
+                            let sw = (mark.col1 - mark.col0) as i32 * cpx as i32;
+                            blend_rect(
+                                &mut buf,
+                                w,
+                                h,
+                                sx,
+                                sy,
+                                sw,
+                                cpy as i32,
+                                body_r,
+                                mark.color,
+                                0.30,
+                            );
+                        }
+                    }
+                }
+                // S5: OSC 8 hyperlinks — underline cells that are not already
+                // underlined, plus a hover highlight over the hovered span.
+                let underline_h = (cpy / 14).max(1);
+                let cols_n = frame.cols as usize;
+                for link in &frame.links {
+                    let row = link.row as usize;
+                    let col0 = link.col as usize;
+                    let len = link.len as usize;
+                    if row >= frame.rows as usize || len == 0 || col0 >= cols_n {
+                        continue;
+                    }
+                    let col1 = (col0 + len).min(cols_n);
+                    let hovered = st
+                        .hover_link
+                        .map(|(hp, hr, hc)| hp == p.id && hr == row && hc >= col0 && hc < col1)
+                        .unwrap_or(false);
+                    if hovered {
+                        let sx = body_r.x + col0 as i32 * cpx as i32;
+                        let sy = body_r.y + row as i32 * cpy as i32;
+                        let sw = (col1 - col0) as i32 * cpx as i32;
+                        blend_rect(
+                            &mut buf,
+                            w,
+                            h,
+                            sx,
+                            sy,
+                            sw,
+                            cpy as i32,
+                            body_r,
+                            amber,
+                            0.20,
+                        );
+                    }
+                    for c in col0..col1 {
+                        let Some(cell) = frame.cells.get(row * cols_n + c) else {
+                            continue;
+                        };
+                        // Respect the cell's own underline style when present.
+                        if cell.a & crate::render::UNDERLINE != 0 {
+                            continue;
+                        }
+                        let sx = body_r.x + c as i32 * cpx as i32;
+                        let sy = body_r.y + row as i32 * cpy as i32 + cpy as i32
+                            - underline_h as i32;
+                        blend_rect(
+                            &mut buf,
+                            w,
+                            h,
+                            sx,
+                            sy,
+                            cpx as i32,
+                            underline_h as i32,
+                            body_r,
+                            amber,
+                            0.85,
+                        );
+                    }
+                }
             }
         } else {
             let lf = cache.fonts.at(12);
@@ -1255,6 +1377,8 @@ mod tests {
             card: None,
             ai: None,
             status: None,
+            live_sel: None,
+            hover_link: None,
         };
         let (w, h, px) = render_canvas(&mut cache, &st, 1200, 800);
         assert_eq!((w, h, px.len()), (1200, 800, 1200 * 800));
@@ -1304,6 +1428,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             let (_w, _h, px) = render_canvas(cache, &st, 1200, 800);
             px
@@ -1344,6 +1470,8 @@ mod tests {
             card: None,
             ai: None,
             status: None,
+            live_sel: None,
+            hover_link: None,
         };
         let (_w, _h, c) = render_canvas(&mut cache, &st1, 1200, 800);
         assert_eq!(cache.thumbs_len(), 4);
@@ -1376,6 +1504,8 @@ mod tests {
             card: None,
             ai: None,
             status: None,
+            live_sel: None,
+            hover_link: None,
         };
         let (_w, _h, px) = render_canvas(&mut cache, &st, 1200, 800);
         // Rig: odd rows are scanline-darkened; still nonzero content.
@@ -1412,6 +1542,8 @@ mod tests {
             card: None,
             ai: None,
             status: None,
+            live_sel: None,
+            hover_link: None,
         };
         let (_, _, px) = render_canvas(&mut cache, &st, 1200, 800);
         let canvas_bg = shade(theme.bg, 0.72);
@@ -1442,6 +1574,8 @@ mod tests {
             card: None,
             ai: None,
             status: None,
+            live_sel: None,
+            hover_link: None,
         };
         let (w, h, px2) = render_canvas(&mut cache, &st2, 1200, 800);
         assert_eq!((w, h), (1200, 800));
@@ -1534,6 +1668,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1602,6 +1738,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1639,6 +1777,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1708,6 +1848,8 @@ mod tests {
                 card,
                 ai,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800)
         };
@@ -1811,6 +1953,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1862,6 +2006,8 @@ mod tests {
                 card: None,
                 ai: None,
                 status: None,
+                live_sel: None,
+                hover_link: None,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1883,6 +2029,65 @@ mod tests {
         // Clearing the selection restores the plain image.
         cv.clear_selection();
         assert_eq!(mk(&mut cache, Some(&cv)), plain);
+    }
+
+    #[test]
+    fn link_underline_hover_and_live_selection_change_pixels() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, mut frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: 0.0, y: 0.0, zoom: 1.0 };
+        let p0 = world.panes[0].clone();
+        // Put a short hyperlink run on row 0 of pane 0 and make sure the text
+        // cells exist (demo frame panes are wide enough).
+        let mut f = frames.get(&p0.id).unwrap().clone();
+        f.cells[0].ch = "L".into();
+        f.cells[1].ch = "I".into();
+        f.cells[2].ch = "N".into();
+        f.cells[3].ch = "K".into();
+        f.cells[4].ch = "S".into();
+        f.links = vec![tadd_proto::LinkSpan {
+            row: 0,
+            col: 0,
+            len: 5,
+            uri: "https://example.org".into(),
+        }];
+        frames.insert(p0.id, f);
+        let mk = |cache: &mut CanvasCache,
+                  live_sel: Option<&crate::copyview::LiveSelection>,
+                  hover_link: Option<(u32, usize, usize)>| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search: None,
+                blocks: None,
+                card: None,
+                ai: None,
+                status: None,
+                live_sel,
+                hover_link,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let link = mk(&mut cache, None, None);
+        let hovered = mk(&mut cache, None, Some((p0.id, 0, 1)));
+        assert_ne!(link, hovered, "hovering a link must change pixels");
+        let mut sel = crate::copyview::LiveSelection::new(p0.id, 0, 0);
+        sel.update(0, 2);
+        let selected = mk(&mut cache, Some(&sel), None);
+        assert_ne!(link, selected, "live selection must change pixels");
+        let far = crate::copyview::LiveSelection::new(p0.id, 50, 50);
+        assert_eq!(mk(&mut cache, Some(&far), None), link, "out-of-frame selection draws nothing");
     }
 
     #[test]

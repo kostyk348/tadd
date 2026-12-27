@@ -419,6 +419,7 @@ mod tests {
             bracketed_paste: false,
             cursor_shape: 0,
             kitty_flags: 0,
+            links: Vec::new(),
             seq: 7,
             scrollback_len: 0,
             cells: vec![

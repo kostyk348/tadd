@@ -22,5 +22,6 @@ pub mod demo;
 pub mod font;
 pub mod keys;
 pub mod layout;
+pub mod links;
 pub mod ppm;
 pub mod render;
