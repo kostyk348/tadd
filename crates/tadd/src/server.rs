@@ -149,15 +149,32 @@ impl Session {
     }
 
     /// Bump seq, build the frame, broadcast it to the session's subscribers.
+    ///
+    /// While the pane is in DECSET 2026 synchronized output (`?2026h`) the
+    /// `frame` event is frozen: no event is published and the pane stays
+    /// dirty so the reader publishes exactly one current frame once the
+    /// mode is released. The returned frame is still the live screen, so
+    /// RPC replies (resize/…) show current content.
     fn flush_frame(&mut self, pane_id: u32) -> Option<Frame> {
         let name = self.name.clone();
-        let frame = {
+        let (frame, sync) = {
             let p = self.panes.get_mut(&pane_id)?;
-            p.seq += 1;
-            p.last_sent = Instant::now();
-            p.dirty = false;
-            Frame::from_screen_pane(&name, pane_id, &p.screen, p.seq)
+            let sync = p.screen.synchronized_output();
+            if !sync {
+                p.seq += 1;
+                p.dirty = false;
+                p.last_sent = Instant::now();
+            }
+            (
+                Frame::from_screen_pane(&name, pane_id, &p.screen, p.seq),
+                sync,
+            )
         };
+        if sync {
+            // Frozen: no `frame` event while 2026 is active. `dirty` stays set
+            // so the pane's reader emits one frame after the release.
+            return Some(frame);
+        }
         let evt = Evt::new("frame", serde_json::to_value(&frame).unwrap_or(Value::Null));
         send_evt(self, &evt);
         Some(frame)
@@ -799,7 +816,7 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
             let st = lock_state(&shared);
             match st.sessions.get(&name).and_then(|s| s.panes.get(&pane_id)) {
                 Some(p) if p.pid == pid => {
-                    if p.dirty {
+                    if p.dirty && !p.screen.synchronized_output() {
                         let elapsed = now.saturating_duration_since(p.last_sent);
                         if elapsed >= FRAME_INTERVAL {
                             Some(0)
@@ -808,6 +825,9 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
                             Some((rem.as_millis() as i32).clamp(1, 16))
                         }
                     } else {
+                        // Idle, or frozen by synchronized output (?2026h):
+                        // wake often enough to notice the release promptly
+                        // without spinning.
                         Some(20)
                     }
                 }
@@ -927,7 +947,11 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
                                     title_changed = true;
                                 }
                                 p.dirty = true;
-                                flush = p.last_sent.elapsed() >= FRAME_INTERVAL;
+                                // Frozen by synchronized output (?2026h): keep
+                                // the pane dirty and publish nothing until the
+                                // release arrives (then one current frame).
+                                flush = p.last_sent.elapsed() >= FRAME_INTERVAL
+                                    && !p.screen.synchronized_output();
                             }
                         }
                         if flush {
@@ -972,7 +996,9 @@ fn reader_loop(shared: Shared, name: String, pane_id: u32, master: i32, pid: i32
             let mut st = lock_state(&shared);
             let need = match st.sessions.get(&name).and_then(|s| s.panes.get(&pane_id)) {
                 Some(p) if p.pid == pid => {
-                    p.dirty && p.last_sent.elapsed() >= FRAME_INTERVAL
+                    p.dirty
+                        && !p.screen.synchronized_output()
+                        && p.last_sent.elapsed() >= FRAME_INTERVAL
                 }
                 _ => false,
             };

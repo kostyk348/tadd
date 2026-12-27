@@ -101,6 +101,8 @@ messages = [
     call(10, "tadd_run", {"command": "printf '\\033]133;A\\033\\\\'; printf '\\033]133;B;cmd=echo BLK-42\\033\\\\'; printf '\\033]133;C\\033\\\\'; echo BLK-42; printf '\\033]133;D;0\\033\\\\'", "idle_ms": 300}),
     call(11, "tadd_blocks", {}),
     call(12, "tadd_block", {"id": "p0-b0"}),
+    call(13, "tadd_run", {"command": "printf '\\033]8;;https://smoke.test/m\\aMCPLINK\\033]8;;\\a'", "idle_ms": 400}),
+    call(14, "tadd_snapshot", {"links": True}),
 ]
 with open(req, "w") as f:
     for m in messages:
@@ -120,13 +122,13 @@ import sys
 out_path, err_path = sys.argv[1], sys.argv[2]
 raw = [l for l in open(out_path).read().splitlines() if l.strip()]
 msgs = [json.loads(l) for l in raw]
-assert len(raw) == 12, f"expected 12 responses (notification must not be answered), got {len(raw)}"
+assert len(raw) == 14, f"expected 14 responses (notification must not be answered), got {len(raw)}"
 by_id = {}
 for m in msgs:
     assert m.get("jsonrpc") == "2.0", f"bad envelope: {m}"
     assert "id" in m, f"response without id: {m}"
     by_id[m["id"]] = m
-assert sorted(by_id) == list(range(1, 13)), f"unexpected ids: {sorted(by_id)}"
+assert sorted(by_id) == list(range(1, 15)), f"unexpected ids: {sorted(by_id)}"
 print(f"responses: {len(raw)}, ids: {sorted(by_id)}")
 
 stderr = open(err_path).read()
@@ -198,7 +200,8 @@ print(f"tadd_run: matched={run['matched']} reason={run['reason']} text has HELLO
 # tadd_snapshot (plain)
 snap = text(5)
 assert "HELLO-42" in snap, f"snapshot lacks HELLO-42:\n{snap}"
-print("tadd_snapshot: HELLO-42 on screen")
+assert "--- links ---" not in snap, f"links section leaked into plain snapshot:\n{snap}"
+print("tadd_snapshot: HELLO-42 on screen, no links section by default")
 
 # tadd_snapshot (scrollback)
 snap_sb = text(6)
@@ -244,6 +247,14 @@ assert "exit: 0" in card, f"block card: {card}"
 assert "--- output ---" in card, f"block card: {card}"
 assert "BLK-42" in card, f"block card missing output: {card}"
 print("tadd_block: card has id/exit/output BLK-42")
+
+# tadd_snapshot with links: true (id 14) — pane printed an OSC 8 link at id 13.
+linked = text(14)
+assert "--- links ---" in linked, f"links section missing:\n{linked}"
+assert "https://smoke.test/m" in linked, f"link uri missing from links section:\n{linked}"
+assert re.search(r"row \d+ col \d+ len \d+ https://smoke\.test/m", linked), \
+    f"links section line format:\n{linked}"
+print("tadd_snapshot(links): --- links --- has https://smoke.test/m")
 
 print("all checks passed")
 PY

@@ -82,6 +82,32 @@ pub fn snapshot_text(data: &Value, scrollback: bool) -> String {
     }
 }
 
+/// OSC 8 hyperlink section appended to a `tadd_snapshot` result when `links`
+/// is requested: one `row R col C len L uri` line per span, or `(no links)`.
+pub fn links_section(data: &Value) -> String {
+    let links = data
+        .get("frame")
+        .and_then(|f| f.get("links"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = String::from("--- links ---");
+    if links.is_empty() {
+        out.push_str("\n(no links)");
+        return out;
+    }
+    for l in &links {
+        out.push_str(&format!(
+            "\nrow {} col {} len {} {}",
+            field(l, "row"),
+            field(l, "col"),
+            field(l, "len"),
+            field_or(l, "uri", "")
+        ));
+    }
+    out
+}
+
 /// Short human summary of a `World` (session, panes, focus, broadcast, camera).
 pub fn world_summary(world: &Value) -> String {
     let session = field_or(world, "session", "?");
@@ -399,6 +425,28 @@ mod tests {
         assert_eq!(snapshot_text(&snap, false), "screen");
         let no_sb = json!({"frame": snap["frame"], "scrollback_text": ""});
         assert_eq!(snapshot_text(&no_sb, true), "screen");
+    }
+
+    #[test]
+    fn links_section_lists_spans_or_none() {
+        let f = frame_from(&["$ echo hi"], 20, 1);
+        let empty = json!({"frame": f});
+        assert_eq!(links_section(&empty), "--- links ---\n(no links)");
+        let none_field = json!({"frame": {"cols": 20, "rows": 1, "cells": [], "links": []}});
+        assert_eq!(links_section(&none_field), "--- links ---\n(no links)");
+        let snap = json!({"frame": {
+            "cols": 20, "rows": 1, "cells": [],
+            "links": [
+                {"row": 0, "col": 2, "len": 8, "uri": "https://a.test/x"},
+                {"row": 1, "col": 0, "len": 3, "uri": "https://b.test/"}
+            ]
+        }});
+        assert_eq!(
+            links_section(&snap),
+            "--- links ---\nrow 0 col 2 len 8 https://a.test/x\nrow 1 col 0 len 3 https://b.test/"
+        );
+        // No frame object at all: degrade to "(no links)" instead of failing.
+        assert_eq!(links_section(&json!({})), "--- links ---\n(no links)");
     }
 
     #[test]

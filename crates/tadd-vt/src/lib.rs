@@ -106,6 +106,15 @@ struct MainSaved {
 }
 
 /// Terminal screen state for one pane.
+/// One horizontal run of cells carrying an OSC 8 hyperlink on the visible screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HyperlinkSpan {
+    pub row: usize,
+    pub col: usize,
+    pub len: usize,
+    pub uri: String,
+}
+
 pub struct Screen {
     cols: usize,
     rows: usize,
@@ -529,6 +538,30 @@ impl Screen {
             }
         };
         self.cur_link = id;
+    }
+
+    /// All OSC 8 hyperlink runs on the visible screen, row-major: consecutive cells
+    /// carrying the same open link are merged into one span.
+    pub fn hyperlink_spans(&self) -> Vec<HyperlinkSpan> {
+        let mut out = Vec::new();
+        for row in 0..self.rows {
+            let mut col = 0;
+            while col < self.cols {
+                let id = self.link_grid[row * self.cols + col];
+                if id == 0 {
+                    col += 1;
+                    continue;
+                }
+                let start = col;
+                while col < self.cols && self.link_grid[row * self.cols + col] == id {
+                    col += 1;
+                }
+                if let Some(uri) = self.link_uris.get((id - 1) as usize) {
+                    out.push(HyperlinkSpan { row, col: start, len: col - start, uri: uri.clone() });
+                }
+            }
+        }
+        out
     }
 
     /// URI of the OSC 8 hyperlink covering `(row, col)`, if any.

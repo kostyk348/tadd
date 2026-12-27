@@ -117,7 +117,10 @@ fn respond(method: &str, params: &Value, id: u64) -> Value {
                 .get("scrollback")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let f = frame_json(session, pane, &["$ echo HELLO-42", "HELLO-42", "$"], 40, 4);
+            let mut f = frame_json(session, pane, &["$ echo HELLO-42", "HELLO-42", "$"], 40, 4);
+            f["links"] = json!([
+                {"row": 1, "col": 0, "len": 8, "uri": "https://example.org/mcp"}
+            ]);
             if scrollback {
                 ok(json!({
                     "frame": f,
@@ -636,6 +639,23 @@ fn snapshot_plain_scrollback_and_pane() {
     let p = mock.last_params("snapshot").unwrap();
     assert_eq!(p["pane"], 1);
     assert_eq!(p["scrollback"], true);
+
+    // links: false (default) appends no links section.
+    assert!(!plain.contains("--- links ---"), "links section leaked: {plain:?}");
+    assert!(!sb.contains("--- links ---"), "links section leaked: {sb:?}");
+
+    // links: true appends the OSC 8 section from frame.links.
+    let r = mcp.request(call(3, "tadd_snapshot", json!({"links": true})));
+    assert_eq!(r["result"]["isError"], false);
+    let linked = text_of(&r);
+    assert!(linked.contains("HELLO-42"), "linked snapshot lost screen: {linked:?}");
+    assert!(
+        linked.contains("--- links ---\nrow 1 col 0 len 8 https://example.org/mcp"),
+        "links section: {linked:?}"
+    );
+    let p = mock.last_params("snapshot").unwrap();
+    assert_eq!(p["scrollback"], false);
+    assert_eq!(p["pane"], 0);
 }
 
 #[test]

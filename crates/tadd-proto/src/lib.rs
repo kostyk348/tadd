@@ -138,6 +138,16 @@ impl CellDto {
     }
 }
 
+/// One horizontal run of cells carrying an OSC 8 hyperlink.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub row: u16,
+    pub col: u16,
+    /// Number of cells in the run (>= 1).
+    pub len: u16,
+    pub uri: String,
+}
+
 /// Full screen image of one pane.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Frame {
@@ -160,6 +170,9 @@ pub struct Frame {
     /// Kitty keyboard protocol flags (0 = off).
     #[serde(default)]
     pub kitty_flags: u16,
+    /// OSC 8 hyperlinks on the visible screen (row-major runs of cells sharing one URI).
+    #[serde(default)]
+    pub links: Vec<LinkSpan>,
     pub seq: u64,
     pub scrollback_len: u32,
     /// rows*cols cells, row-major
@@ -187,6 +200,16 @@ impl Frame {
             bracketed_paste: s.bracketed_paste(),
             cursor_shape: s.cursor_shape(),
             kitty_flags: s.kitty_flags(),
+            links: s
+                .hyperlink_spans()
+                .into_iter()
+                .map(|h| LinkSpan {
+                    row: h.row as u16,
+                    col: h.col as u16,
+                    len: h.len as u16,
+                    uri: h.uri,
+                })
+                .collect(),
             seq,
             scrollback_len: s.scrollback_len() as u32,
             cells: s.cells().iter().map(CellDto::from_cell).collect(),

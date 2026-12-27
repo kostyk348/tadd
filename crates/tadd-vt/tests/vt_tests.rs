@@ -1127,6 +1127,94 @@ fn osc8_links_move_with_text_and_clear_on_erase() {
 }
 
 // ---------------------------------------------------------------------------
+// S5: Screen::hyperlink_spans() — merged runs of OSC 8 links on the screen
+// ---------------------------------------------------------------------------
+
+use tadd_vt::HyperlinkSpan;
+
+fn span(row: usize, col: usize, len: usize, uri: &str) -> HyperlinkSpan {
+    HyperlinkSpan { row, col, len, uri: uri.to_string() }
+}
+
+#[test]
+fn hyperlink_spans_merges_runs_and_two_links_in_one_row() {
+    let mut s = Screen::new(40, 4);
+    // Row 0: link A (2 cells), link B (3 cells), plain text.
+    feed(
+        &mut s,
+        "\x1b]8;;https://a.test/one\x07AA\x1b]8;;https://b.test/two\x07BBB\x1b]8;;\x07xx\r\n",
+    );
+    // Row 1: the same URI opened twice back-to-back still merges into one span
+    // (same link id, adjacent cells), then a different URI separated by a gap.
+    feed(
+        &mut s,
+        "\x1b]8;;https://a.test/one\x07C\x1b]8;;\x07\x1b]8;;https://a.test/one\x07D\x1b]8;;\x07 \
+         \x1b]8;;https://c.test/three\x07EF\x1b]8;;\x07\r\n",
+    );
+    // Row 2: plain text before and after a link, so col != 0.
+    feed(&mut s, "  \x1b]8;;https://d.test/four\x07GG\x1b]8;;\x07  \r\n");
+
+    let spans = s.hyperlink_spans();
+    assert_eq!(
+        spans,
+        vec![
+            span(0, 0, 2, "https://a.test/one"),
+            span(0, 2, 3, "https://b.test/two"),
+            span(1, 0, 2, "https://a.test/one"),
+            span(1, 3, 2, "https://c.test/three"),
+            span(2, 2, 2, "https://d.test/four"),
+        ],
+        "unexpected spans: {spans:?}"
+    );
+}
+
+#[test]
+fn hyperlink_spans_shift_with_scrollback() {
+    let mut s = Screen::new(10, 2);
+    feed(&mut s, "AB\r\n");
+    feed(&mut s, "\x1b]8;;https://x.test\x07CD\x1b]8;;\x07");
+    assert_eq!(s.hyperlink_spans(), vec![span(1, 0, 2, "https://x.test")]);
+    // Newline on the last row scrolls the screen: the span moves up with text.
+    feed(&mut s, "\r\n");
+    assert_eq!(s.hyperlink_spans(), vec![span(0, 0, 2, "https://x.test")]);
+    // Another scroll pushes it off the visible screen entirely.
+    feed(&mut s, "\r\n");
+    assert!(s.hyperlink_spans().is_empty(), "spans: {:?}", s.hyperlink_spans());
+}
+
+#[test]
+fn hyperlink_spans_close_erase_and_overwrite() {
+    let mut s = Screen::new(20, 3);
+    feed(&mut s, "\x1b]8;;https://k.test\x07LINK\x1b]8;;\x07 plain");
+    assert_eq!(s.hyperlink_spans(), vec![span(0, 0, 4, "https://k.test")]);
+
+    // OSC 8;; (empty URI) closes the link: following cells are not linked.
+    feed(&mut s, " more\x1b]8;;https://k.test\x07T\x1b]8;;\x07");
+    let spans = s.hyperlink_spans();
+    assert_eq!(spans.len(), 2, "spans: {spans:?}");
+    assert_eq!(spans[0], span(0, 0, 4, "https://k.test"));
+    // "LINK plain more" is 15 cells; T is at col 15.
+    assert_eq!(spans[1], span(0, 15, 1, "https://k.test"), "spans: {spans:?}");
+
+    // Writing a plain character over a linked cell splits the run.
+    feed(&mut s, "\x1b[1;2Hx");
+    let spans = s.hyperlink_spans();
+    assert_eq!(
+        spans,
+        vec![
+            span(0, 0, 1, "https://k.test"),
+            span(0, 2, 2, "https://k.test"),
+            span(0, 15, 1, "https://k.test"),
+        ],
+        "spans: {spans:?}"
+    );
+
+    // Erasing the display drops all link cells.
+    feed(&mut s, "\x1b[2J");
+    assert!(s.hyperlink_spans().is_empty(), "spans: {:?}", s.hyperlink_spans());
+}
+
+// ---------------------------------------------------------------------------
 // S4: replay corpus (crates/tadd-vt/tests/corpus/*.vt + *.expected)
 // ---------------------------------------------------------------------------
 

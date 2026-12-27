@@ -92,13 +92,25 @@ from its stdout (`initialize` → `notifications/initialized` → `tools/list` �
 
 All tools accept an optional `session` argument (default `"main"`).
 
+`tadd_snapshot` with `links: true` keeps the plain screen text and appends:
+
+```
+--- links ---
+row 0 col 12 len 8 https://example.org/a
+```
+
+The spans come from `Frame.links` (the daemon's OSC 8 hyperlink runs on the
+visible screen); with `scrollback: true` the scrollback text is still used for
+the screen part. The tool count stays 15 — `links` is just another optional
+argument.
+
 ## Tools
 
 | name | arguments | what it does |
 |---|---|---|
 | `tadd_list_sessions` | `{}` | `session.list` → text table of sessions |
 | `tadd_world` | `{session?}` | `world.get` → short summary + pretty World JSON (panes, camera, focus, broadcast) |
-| `tadd_snapshot` | `{session?, pane?, scrollback?}` | `snapshot` → screen text (or `scrollback_text` when `scrollback: true`) |
+| `tadd_snapshot` | `{session?, pane?, scrollback?, links?}` | `snapshot` → screen text (or `scrollback_text` when `scrollback: true`); `links: true` appends a `--- links ---` section with one `row R col C len L uri` line per OSC 8 hyperlink span on the visible frame (`(no links)` when there are none) |
 | `tadd_run` | `{session?, pane?, command, wait_contains?, idle_ms?, timeout_ms?}` | `input` (`command` + `\r`) then `wait` (contains or idle; default idle 400 ms, timeout 10000 ms) → JSON `{matched, reason, text}` |
 | `tadd_send_keys` | `{session?, pane?, text}` | `input` raw bytes (no Enter added) |
 | `tadd_pane_new` | `{session?, x?, y?, cols?, rows?, shell?, cwd?, argv?}` | `pane.new` → `pane <id> x=<x> y=<y> cols=<cols> rows=<rows>` |
@@ -135,6 +147,7 @@ Response:
 * `scripts/test_mcp.sh` starts a real `target/debug/tadd --shell /bin/sh`, feeds
   a fixed stdin sequence to `target/debug/tadd-mcp` and validates the
   responses with python3: `initialize`, `tools/list` (15 tools), `tadd_world`,
-  `tadd_run` (`echo HELLO-42` + `wait_contains`), `tadd_snapshot`,
+  `tadd_run` (`echo HELLO-42` + `wait_contains`), `tadd_snapshot` (plain,
+  scrollback, and `links: true` after printing an OSC 8 link from the pane),
   `tadd_search`, `tadd_split`, `tadd_list_sessions`, `tadd_blocks`,
   `tadd_block` (after emitting OSC 133 markers from the shell).

@@ -89,13 +89,14 @@ pub fn tool_list() -> Value {
         }),
         json!({
             "name": "tadd_snapshot",
-            "description": "Get the text of a pane's screen (optionally including scrollback).",
+            "description": "Get the text of a pane's screen (optionally including scrollback and OSC 8 hyperlinks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "session": session_prop(),
                     "pane": pane_prop(false),
-                    "scrollback": {"type": "boolean", "description": "Include scrollback lines (default false)."}
+                    "scrollback": {"type": "boolean", "description": "Include scrollback lines (default false)."},
+                    "links": {"type": "boolean", "description": "Append a section listing OSC 8 hyperlink spans (row col len uri) from the visible frame (default false)."}
                 },
                 "required": []
             }
@@ -466,12 +467,18 @@ fn tool_snapshot(d: &Daemon, args: &Value) -> Result<String, CallError> {
     let session = session_arg(args)?;
     let pane = opt_u32(args, "pane")?.unwrap_or(0);
     let scrollback = opt_bool(args, "scrollback")?.unwrap_or(false);
+    let links = opt_bool(args, "links")?.unwrap_or(false);
     let data = call(
         d,
         "snapshot",
         json!({"session": session, "pane": pane, "scrollback": scrollback}),
     )?;
-    Ok(render::snapshot_text(&data, scrollback))
+    let mut text = render::snapshot_text(&data, scrollback);
+    if links {
+        text.push('\n');
+        text.push_str(&render::links_section(&data));
+    }
+    Ok(text)
 }
 
 fn tool_run(d: &Daemon, args: &Value) -> Result<String, CallError> {

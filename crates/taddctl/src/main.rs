@@ -300,6 +300,7 @@ fn main() {
              commands:\n\
              \x20 list | new [--name N] [--shell S] [--cwd D] [--cols N] [--rows N] | ping | kill | detach\n\
              \x20 snapshot [--pane N] [--scrollback]\n\
+             \x20 links [--pane N] [--json]\n\
              \x20 send [--pane N] <text> | send-line [--pane N] <text>\n\
              \x20 wait [--pane N] [--contains STR] [--idle MS] [--timeout MS] [--scrollback]\n\
              \x20 resize [--pane N] --cols N --rows N | signal [--pane N] <int|term|kill|hup>\n\
@@ -448,6 +449,51 @@ fn main() {
                 match serde_json::from_value::<Snapshot>(data) {
                     Ok(snap) => println!("{}", snap.frame.text()),
                     Err(e) => die(format!("bad snapshot: {e}")),
+                }
+            }
+        }
+        "links" => {
+            let mut pane: u32 = 0;
+            let mut i = 1;
+            while i < args.len() {
+                if global_flag(&mut cli, &args, &mut i) {
+                    i += 1;
+                    continue;
+                }
+                match args[i].as_str() {
+                    "--pane" => {
+                        let v = take_val(&args, &mut i, "--pane");
+                        pane = parse_num(&v, "--pane");
+                    }
+                    other => die(format!("unknown flags for links: {other}")),
+                }
+                i += 1;
+            }
+            let sock = cli.sock.clone().unwrap_or_else(default_sock_path);
+            let params = SnapshotParams {
+                session: cli.session.clone(),
+                pane,
+                scrollback: false,
+            };
+            let data = rpc(&sock, "snapshot", serde_json::to_value(params).unwrap());
+            let links = data
+                .get("frame")
+                .and_then(|f| f.get("links"))
+                .and_then(|l| l.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if cli.json {
+                println!("{}", json!({"pane": pane, "links": links}));
+            } else {
+                let spans: Vec<LinkSpan> = links
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value::<LinkSpan>(v.clone())
+                            .unwrap_or_else(|e| die(format!("bad link span: {e}")))
+                    })
+                    .collect();
+                for l in &spans {
+                    println!("{}\t{}\t{}\t{}", l.row, l.col, l.len, l.uri);
                 }
             }
         }

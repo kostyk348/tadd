@@ -26,7 +26,7 @@ TRANSPORT:
 TOOLS (all take an optional `session`, default \"main\"):
     tadd_list_sessions   List terminal sessions in the tadd daemon
     tadd_world           World of a session: summary + pretty JSON (panes, camera, focus, broadcast)
-    tadd_snapshot        Pane screen text (optionally with scrollback)
+    tadd_snapshot        Pane screen text (optionally with scrollback / OSC 8 links)
     tadd_run             Type a command into a pane and wait for output or idle
     tadd_send_keys       Send raw bytes to a pane
     tadd_pane_new        Create a new pane on the canvas
