@@ -101,14 +101,15 @@ for r in range(f["rows"]):
         style = (a >> 10) & 7
         assert a & 0x08, f"underline missing on {ch} attrs={a:#x}"
         assert a & 0x80, f"strike missing on {ch} attrs={a:#x}"
-        assert style == 2, f"double underline style expected on {ch}, got {style} attrs={a:#x}"
+        # SGR 4:x is stored 0-based internally (4:1 -> 0 single, 4:2 -> 1 double, 4:3 -> 2 curly).
+        assert style == 1, f"double underline style expected on {ch}, got {style} attrs={a:#x}"
     j = t.find(" CURL")
     j = j + 1 if j >= 0 else -1
     assert j >= 0
     a = cells[r*cols+j]["a"]
     assert a & 0x08, "underline missing on CURL"
     assert (a & 0x80) == 0, "strike leaked onto CURL"
-    assert ((a >> 10) & 7) == 3, f"curly underline expected on CURL, got {(a>>10)&7} attrs={a:#x}"
+    assert ((a >> 10) & 7) == 2, f"curly underline expected on CURL, got {(a>>10)&7} attrs={a:#x}"
     break
 assert found, "row containing DBLCURL not found"
 print("SGR 4:2 + 9 (double + strike) and 4:3 (curly, no strike): OK")

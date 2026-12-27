@@ -838,10 +838,15 @@ fn resize_preserves_and_clips_content() {
     let mut s = Screen::new(4, 2);
     feed(&mut s, "abcd\r\nef");
     assert_eq!(s.text(), "abcd\nef");
+    // S6 reflow: the 4-char explicit line re-wraps at width 2 ("ab" / "cd")
+    // and the cursor stays after "ef".
     s.resize(2, 3);
     assert_eq!(s.cols(), 2);
     assert_eq!(s.rows(), 3);
-    assert_eq!(s.text(), "ab\nef\n");
+    assert_eq!(s.text(), "ab\ncd\nef");
+    // "ef" fills the 2 columns, so the cursor sits on the last cell with a
+    // pending wrap.
+    assert_eq!(s.cursor(), (2, 1));
 
     // Growing preserves the full width of the original content.
     let mut s = Screen::new(4, 2);
