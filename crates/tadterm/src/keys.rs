@@ -248,8 +248,17 @@ fn kitty_named_code(named: &NamedKey) -> Option<u32> {
 }
 
 fn csi_u(code: u32, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    csi_u_fields(&code.to_string(), mods, ev)
+}
+
+/// Kitty alternate-key form: `CSI unicode-key:shifted-key ; mods:ev u`.
+fn csi_u_alt(base: u32, shifted: u32, mods: u32, ev: Option<u32>) -> Vec<u8> {
+    csi_u_fields(&format!("{base}:{shifted}"), mods, ev)
+}
+
+fn csi_u_fields(code: &str, mods: u32, ev: Option<u32>) -> Vec<u8> {
     // Kitty: modifiers field omitted when 1; event type appended as `:ev`.
-    let mut s = format!("\x1b[{}", code);
+    let mut s = format!("\x1b[{code}");
     if mods != 1 || ev.is_some() {
         s.push(';');
         s.push_str(&mods.to_string());
@@ -346,6 +355,7 @@ pub fn encode_key_ex(
     let dis = kitty_flags & KITTY_DISAMBIGUATE != 0;
     let all = kitty_flags & KITTY_ALL_KEYS != 0;
     let events = kitty_flags & KITTY_REPORT_EVENTS != 0;
+    let alt_keys = kitty_flags & KITTY_ALTERNATE_KEYS != 0;
     if event_type != 1 && !events {
         return None;
     }
@@ -455,10 +465,33 @@ pub fn encode_key_ex(
             // Shift alone on a printable key still yields text: keep legacy UTF-8
             // bytes (winit gives us the shifted codepoint, not the base-layout
             // key kitty expects in `CSI code;2u`). Ctrl/Alt and explicit
-            // all-keys/report-events modes use CSI u.
+            // all-keys/report-events modes use CSI u. With bit2 (report
+            // With bit2 (report alternate keys) Shift on an ASCII letter
+            // reports the base key and the shifted key per kitty:
+            // `CSI base:shifted ; mods u` (e.g. Shift+a -> CSI 97:65;2u).
+            // Shifted punctuation has an unknown base-layout key from winit,
+            // so it stays on the legacy text path (fish-compatible).
             let ctrl_or_alt = ctrl || alt;
-            let need_csi = all || ev.is_some() || event_type != 1 || (dis && ctrl_or_alt);
+            let alt_base = if alt_keys && shift {
+                let ch = s.chars().next()?;
+                if ch.is_ascii_uppercase() {
+                    Some(ch.to_ascii_lowercase() as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let need_csi = all
+                || ev.is_some()
+                || event_type != 1
+                || (dis && ctrl_or_alt)
+                || alt_base.is_some()
+                || (alt_keys && alt && !shift);
             if need_csi {
+                if let Some(base) = alt_base {
+                    return Some(csi_u_alt(base, code, mods, ev));
+                }
                 return Some(csi_u(code, mods, ev));
             }
             encode_key(logical, text, false, false, app_cursor)
@@ -703,6 +736,33 @@ mod tests {
         assert_eq!(encode_key_ex(&named(NamedKey::ArrowUp), None, false, false, false, false, evd, 3).unwrap(), b"\x1b[1;1:3A");
         // Ctrl+arrow with event type and modifiers.
         assert_eq!(encode_key_ex(&named(NamedKey::ArrowDown), None, true, false, false, false, evd, 3).unwrap(), b"\x1b[1;5:3B");
+    }
+
+    #[test]
+    fn kitty_alternate_keys_bit2() {
+        // bit2 alone: Shift on an ASCII letter reports base:shifted per kitty.
+        let alt = KITTY_ALTERNATE_KEYS;
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, alt, 1).unwrap(), b"\x1b[97:65;2u");
+        // Shifted punctuation keeps legacy text (base-layout key unknown).
+        assert_eq!(encode_key_ex(&chr("("), Some("("), false, false, true, false, alt, 1).unwrap(), b"(");
+        // Alt on a printable key goes through CSI u too: mods = 1 + 2 = 3.
+        assert_eq!(encode_key_ex(&chr("x"), Some("x"), false, true, false, false, alt, 1).unwrap(), b"\x1b[120;3u");
+        // Plain keys stay legacy bytes with bit2 alone.
+        assert_eq!(encode_key_ex(&chr("a"), Some("a"), false, false, false, false, alt, 1).unwrap(), b"a");
+        // Without bit2, Shift-only keys keep the legacy UTF-8 path (fish fix).
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, KITTY_DISAMBIGUATE, 1).unwrap(), b"A");
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, 0, 1).unwrap(), b"A");
+        // bit2 + disambiguate: same kitty alternate-key form.
+        let altd = KITTY_ALTERNATE_KEYS | KITTY_DISAMBIGUATE;
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, altd, 1).unwrap(), b"\x1b[97:65;2u");
+        // Ctrl+Shift keeps both modifiers: mods = 1 + 1 + 4 = 6.
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), true, false, true, false, altd, 1).unwrap(), b"\x1b[97:65;6u");
+        // Event types combine with the alternate-key form.
+        let altev = KITTY_ALTERNATE_KEYS | KITTY_REPORT_EVENTS;
+        assert_eq!(encode_key_ex(&chr("A"), Some("A"), false, false, true, false, altev, 1).unwrap(), b"\x1b[97:65;2u");
+        assert_eq!(encode_key_ex(&chr("A"), None, false, false, true, false, altev, 3).unwrap(), b"\x1b[97:65;2:3u");
+        // Named keys are unaffected by bit2.
+        assert_eq!(encode_key_ex(&named(NamedKey::Space), Some(" "), false, false, true, false, alt, 1).unwrap(), b" ");
     }
 
     #[test]

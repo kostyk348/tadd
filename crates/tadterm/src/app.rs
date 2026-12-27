@@ -29,6 +29,10 @@ use crate::copyview::{
 use crate::font::Font;
 use crate::ime::{ImeEvent, ImeOutcome, ImeState};
 use crate::keys::{encode_key_ex, is_prefix_key, prefix_command, PrefixCmd, KITTY_REPORT_EVENTS};
+use crate::mouse::{
+    encode_mouse, route_mouse, MouseButton as TMouseButton, MouseEventKind, MouseMods, MouseReport,
+    MouseRoute,
+};
 use crate::layout::{
     center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, geometry_changes, hit_test,
     minimap_map, minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
@@ -83,7 +87,12 @@ enum DragKind {
     Select,
     /// S5: press on a pane body; becomes a live-screen rectangular selection
     /// when the mouse moves, or a link click on release without drag.
-    LiveSelect { pane: u32, row: usize, col: usize },
+    /// S7: `allow_link` is false for Alt/Shift-drag selection override while
+    /// the app owns the mouse (clicks must not open links then).
+    LiveSelect { pane: u32, row: usize, col: usize, allow_link: bool },
+    /// S7: press inside a pane body whose app enabled mouse reporting; motion
+    /// (1002/1003) and release are forwarded to the PTY until release.
+    AppMouse { pane: u32, button: TMouseButton, last_row: usize, last_col: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +140,8 @@ pub struct Model {
     live_sel: Option<LiveSelection>,
     /// S5: last computed hovered hyperlink cell (pane, row, col).
     hover_link: Option<(u32, usize, usize)>,
+    /// S7: last pane cell reported for 1003 hover motion (dedupe).
+    hover_mouse_cell: Option<(u32, usize, usize)>,
     /// S6: basic IME state (enabled flag + preedit shown in the HUD).
     ime: ImeState,
 }
@@ -340,6 +351,7 @@ impl App {
             next_ai_id: 1,
             live_sel: None,
             hover_link: None,
+            hover_mouse_cell: None,
             ime: ImeState::new(),
         };
         App {
@@ -1326,6 +1338,35 @@ impl App {
         let _ = event_loop;
     }
 
+    /// S7: current mouse modifiers (from winit's modifier state).
+    fn mouse_mods(&self) -> MouseMods {
+        match &self.win {
+            Some(st) => MouseMods {
+                shift: st.mods.shift_key(),
+                alt: st.mods.alt_key(),
+                ctrl: st.mods.control_key(),
+            },
+            None => MouseMods::default(),
+        }
+    }
+
+    /// S7: `Frame.mouse_mode` bits of `pane` (0 when unknown/off).
+    fn pane_mouse_mode(&self, pane: u32) -> u16 {
+        self.model.frames.get(&pane).map(|f| f.mouse_mode).unwrap_or(0)
+    }
+
+    /// S7: encode and send one mouse-report event for `pane` through the
+    /// normal `input` RPC. Inactive tracking modes/events encode to nothing.
+    fn send_mouse(&self, pane: u32, kind: MouseEventKind, row: usize, col: usize, mods: MouseMods) {
+        let Some(p) = self.model.pane(pane) else { return };
+        let rep = MouseReport { kind, mods, row, col, cols: p.cols, rows: p.rows };
+        if let Some(bytes) = encode_mouse(self.pane_mouse_mode(pane), &rep) {
+            if let Some(c) = &self.client {
+                let _ = c.input(pane, &bytes);
+            }
+        }
+    }
+
     /// S5: pane-local cell under screen pixel `(x, y)` when it is inside the
     /// pane body (not title/edge), `None` outside.
     fn body_cell_at(&self, pane_id: u32, x: f64, y: f64, w: u32, h: u32) -> Option<(usize, usize)> {
@@ -1384,6 +1425,10 @@ impl App {
         };
         let (row, col) = self.body_cell_at(id, cx, cy, w, h)?;
         let frame = self.model.frames.get(&id)?;
+        // S7: when the app requested the mouse, links are not clickable.
+        if frame.mouse_mode != 0 {
+            return None;
+        }
         if crate::links::link_at(frame, row, col).is_some() {
             Some((id, row, col))
         } else {
@@ -1465,7 +1510,7 @@ impl App {
         }
     }
 
-    fn on_mouse_press(&mut self, w: u32, h: u32) {
+    fn on_mouse_press(&mut self, w: u32, h: u32, button: TMouseButton) {
         if self.model.help {
             self.model.help = false;
             return;
@@ -1477,12 +1522,15 @@ impl App {
         let (cx, cy) = self.model.cursor;
         // S4: in the scroll/copy view a drag inside the pane body selects text.
         if self.model.scroll.is_some() {
-            self.scroll_press(cx, cy, w, h);
+            if button == TMouseButton::Left {
+                self.scroll_press(cx, cy, w, h);
+            }
             return;
         }
         let view = self.model.view(w, h);
         let panes = effective_panes(&self.model.world, self.model.preview);
         let hit = hit_test(&view, &panes, self.model.world.focus, cx as f32, cy as f32);
+        let mods = self.mouse_mods();
         if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
             eprintln!("mousedbg: press at {:.1},{:.1} hit={:?} cpx={} cpy={} cam={:?}", cx, cy, hit, view.cpx(), view.cpy(), view.cam);
         }
@@ -1500,6 +1548,11 @@ impl App {
             }
         }
         let now = Instant::now();
+        // Non-left buttons are only handled by app mouse reporting (below);
+        // elsewhere the client keeps its S5 left-button-only gestures.
+        if button != TMouseButton::Left && !matches!(hit, Hit::Body(_)) {
+            return;
+        }
         match hit {
             Hit::Hud => {}
             Hit::Minimap => {
@@ -1534,6 +1587,35 @@ impl App {
                 }
             }
             Hit::Body(id) => {
+                // S7: if this pane's app enabled mouse reporting, plain
+                // gestures go to the PTY; Alt/Shift overrides for local select.
+                let mode = self.pane_mouse_mode(id);
+                let route = route_mouse(mode, mods.shift, mods.alt);
+                if route == MouseRoute::App {
+                    if self.model.world.focus != Some(id) {
+                        if let Some(c) = &self.client {
+                            let _ = c.focus(id);
+                        }
+                    }
+                    self.model.focus_pane_local(id);
+                    if let Some((row, col)) = self.body_cell_at(id, cx, cy, w, h) {
+                        self.send_mouse(id, MouseEventKind::Press(button), row, col, mods);
+                        self.model.drag = Some(Drag {
+                            kind: DragKind::AppMouse {
+                                pane: id,
+                                button,
+                                last_row: row,
+                                last_col: col,
+                            },
+                            start_px: (cx, cy),
+                            start_cam: self.model.camera,
+                        });
+                    }
+                    return;
+                }
+                if button != TMouseButton::Left {
+                    return;
+                }
                 if self.model.world.focus != Some(id) {
                     if let Some(c) = &self.client {
                         let _ = c.focus(id);
@@ -1543,11 +1625,18 @@ impl App {
                     self.model.focus_pane_local(id);
                 }
                 // S5: press on the live screen may become a drag selection or,
-                // without drag, a link click (decided on release).
+                // without drag, a link click (decided on release). S7: under
+                // mouse mode with Alt/Shift this is a local selection and the
+                // release never opens links.
                 if !view.is_overview() && self.model.frames.contains_key(&id) {
                     if let Some((row, col)) = self.body_cell_at(id, cx, cy, w, h) {
                         self.model.drag = Some(Drag {
-                            kind: DragKind::LiveSelect { pane: id, row, col },
+                            kind: DragKind::LiveSelect {
+                                pane: id,
+                                row,
+                                col,
+                                allow_link: mode == 0,
+                            },
                             start_px: (cx, cy),
                             start_cam: self.model.camera,
                         });
@@ -1603,8 +1692,31 @@ impl App {
         }
     }
 
-    fn on_mouse_release(&mut self) {
-        let Some(drag) = self.model.drag.take() else { return };
+    fn on_mouse_release(&mut self, button: TMouseButton) {
+        let Some(drag) = self.model.drag.take() else { return; };
+        // S7: app mouse drags carry their own button; other gestures are
+        // left-button only (non-left releases are ignored without cancelling).
+        if let DragKind::AppMouse { pane, button: held, .. } = drag.kind {
+            if held == button {
+                let (cx, cy) = self.model.cursor;
+                let (w, h) = self.window_size();
+                let mods = self.mouse_mods();
+                if let Some((row, col)) = self.live_cell_clamped(pane, cx, cy, w, h) {
+                    self.send_mouse(pane, MouseEventKind::Release(held), row, col, mods);
+                }
+                self.model.preview = None;
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+            } else {
+                self.model.drag = Some(drag);
+            }
+            return;
+        }
+        if button != TMouseButton::Left {
+            self.model.drag = Some(drag);
+            return;
+        }
         match drag.kind {
             DragKind::Move { pane, .. } => {
                 if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
@@ -1631,11 +1743,11 @@ impl App {
                     eprintln!("mousedbg: release select");
                 }
             }
-            DragKind::LiveSelect { pane, row, col } => {
+            DragKind::LiveSelect { pane, row, col, allow_link } => {
                 let (sx, sy) = drag.start_px;
                 let (cx, cy) = self.model.cursor;
                 let moved = (cx - sx).abs() > 3.0 || (cy - sy).abs() > 3.0;
-                if !moved {
+                if !moved && allow_link {
                     // S5: click without drag on a hyperlink cell opens its URI.
                     let uri = self
                         .model
@@ -1648,6 +1760,7 @@ impl App {
                     }
                 }
             }
+            DragKind::AppMouse { .. } => {}
             DragKind::Pan => {
                 if std::env::var("TADTERM_KEYDBG").map(|v| !v.is_empty()).unwrap_or(false) {
                     eprintln!("mousedbg: release pan");
@@ -1680,7 +1793,55 @@ impl App {
                 st.window.request_redraw();
             }
         }
-        let Some(drag) = self.model.drag else { return };
+        // S7: motion while an app mouse grab is active (1002/1003), or hover
+        // motion over the focused pane body when 1003 any-motion is enabled.
+        let mods = self.mouse_mods();
+        if let Some(drag) = self.model.drag {
+            if let DragKind::AppMouse { pane, button, last_row, last_col } = drag.kind {
+                if let Some((r, c)) = self.live_cell_clamped(pane, x, y, w, h) {
+                    if (r, c) != (last_row, last_col) {
+                        self.send_mouse(pane, MouseEventKind::Motion(Some(button)), r, c, mods);
+                        if let Some(d) = self.model.drag.as_mut() {
+                            if let DragKind::AppMouse { last_row: lr, last_col: lc, .. } = &mut d.kind {
+                                *lr = r;
+                                *lc = c;
+                            }
+                        }
+                    }
+                }
+                if let Some(st) = &self.win {
+                    st.window.request_redraw();
+                }
+                return;
+            }
+        } else if !self.model.help
+            && self.model.scroll.is_none()
+            && self.model.search.is_none()
+            && self.model.ai.is_none()
+            && self.model.card.is_none()
+            && self.model.blocks.is_none()
+        {
+            let view = self.model.view(w, h);
+            let panes = effective_panes(&self.model.world, self.model.preview);
+            let mut hover_cell = None;
+            if let Hit::Body(id) = hit_test(&view, &panes, self.model.world.focus, x as f32, y as f32) {
+                if self.model.world.focus == Some(id) {
+                    let mode = self.pane_mouse_mode(id);
+                    if route_mouse(mode, mods.shift, mods.alt) == MouseRoute::App {
+                        if let Some((r, c)) = self.body_cell_at(id, x, y, w, h) {
+                            if self.model.hover_mouse_cell != Some((id, r, c)) {
+                                self.send_mouse(id, MouseEventKind::Motion(None), r, c, mods);
+                                hover_cell = Some((id, r, c));
+                            } else {
+                                hover_cell = Some((id, r, c));
+                            }
+                        }
+                    }
+                }
+            }
+            self.model.hover_mouse_cell = hover_cell;
+        }
+        let Some(drag) = self.model.drag else { return; };
         let (start_x, start_y) = drag.start_px;
         let view = self.model.view(w, h);
         let cpx = view.cpx() as f64;
@@ -1694,6 +1855,7 @@ impl App {
                 DragKind::Pan => "pan",
                 DragKind::Select => "select",
                 DragKind::LiveSelect { .. } => "live-select",
+                DragKind::AppMouse { .. } => "app-mouse",
             };
             eprintln!("mousedbg: move x={:.1} y={:.1} start=({:.1},{:.1}) dx={:.2} dy={:.2} kind={}", x, y, start_x, start_y, dx, dy, k);
         }
@@ -1726,7 +1888,7 @@ impl App {
                     }
                 }
             }
-            DragKind::LiveSelect { pane, row, col } => {
+            DragKind::LiveSelect { pane, row, col, .. } => {
                 // S5: past a small drag threshold, select a rectangle on the
                 // pane's live screen; below it the gesture stays a click.
                 if (x - start_x).abs() > 3.0 || (y - start_y).abs() > 3.0 {
@@ -1750,6 +1912,7 @@ impl App {
                     }
                 }
             }
+            DragKind::AppMouse { .. } => {}
         }
         if let Some(st) = &self.win {
             st.window.request_redraw();
@@ -1805,6 +1968,35 @@ impl App {
                 st.window.request_redraw();
             }
             return;
+        }
+        // S7: wheel over the body of a pane whose app enabled mouse reporting
+        // goes to the PTY as wheel reports (never pans/zooms the canvas).
+        {
+            let (cx, cy) = self.model.cursor;
+            let view = self.model.view(w, h);
+            let panes = effective_panes(&self.model.world, self.model.preview);
+            if let Hit::Body(id) =
+                hit_test(&view, &panes, self.model.world.focus, cx as f32, cy as f32)
+            {
+                if self.pane_mouse_mode(id) != 0 {
+                    let mods = self.mouse_mods();
+                    if let Some((row, col)) = self.body_cell_at(id, cx, cy, w, h) {
+                        let kind = if dy > 0.0 {
+                            MouseEventKind::WheelUp
+                        } else {
+                            MouseEventKind::WheelDown
+                        };
+                        let n = dy.abs().round().max(1.0).min(10.0) as usize;
+                        for _ in 0..n {
+                            self.send_mouse(id, kind, row, col, mods);
+                        }
+                        if let Some(st) = &self.win {
+                            st.window.request_redraw();
+                        }
+                        return;
+                    }
+                }
+            }
         }
         let (ctrl, shift) = self
             .win
@@ -1936,16 +2128,23 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor_moved(position.x, position.y);
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                let b = match button {
+                    MouseButton::Left => Some(TMouseButton::Left),
+                    MouseButton::Middle => Some(TMouseButton::Middle),
+                    MouseButton::Right => Some(TMouseButton::Right),
+                    _ => None,
+                };
+                let Some(b) = b else { return };
                 let (w, h) = self.window_size();
                 match state {
                     ElementState::Pressed => {
-                        self.on_mouse_press(w, h);
+                        self.on_mouse_press(w, h, b);
                         if let Some(st) = &self.win {
                             st.window.request_redraw();
                         }
                     }
-                    ElementState::Released => self.on_mouse_release(),
+                    ElementState::Released => self.on_mouse_release(b),
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),

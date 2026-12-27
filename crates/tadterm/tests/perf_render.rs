@@ -41,6 +41,7 @@ fn big_frame(cols: u16, rows: u16) -> Frame {
         alt: false,
         app_cursor_keys: false,
         bracketed_paste: false,
+        mouse_mode: 0,
         cursor_shape: 0,
         kitty_flags: 0,
         links: Vec::new(),

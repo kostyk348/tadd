@@ -24,5 +24,6 @@ pub mod ime;
 pub mod keys;
 pub mod layout;
 pub mod links;
+pub mod mouse;
 pub mod ppm;
 pub mod render;
