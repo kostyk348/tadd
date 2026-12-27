@@ -173,6 +173,9 @@ pub struct Frame {
     /// OSC 8 hyperlinks on the visible screen (row-major runs of cells sharing one URI).
     #[serde(default)]
     pub links: Vec<LinkSpan>,
+    /// Mouse reporting mode bits (DECSET 1000/1002/1003 -> bits 1/2/4, 1006 SGR -> bit 8).
+    #[serde(default)]
+    pub mouse_mode: u16,
     pub seq: u64,
     pub scrollback_len: u32,
     /// rows*cols cells, row-major
@@ -200,6 +203,7 @@ impl Frame {
             bracketed_paste: s.bracketed_paste(),
             cursor_shape: s.cursor_shape(),
             kitty_flags: s.kitty_flags(),
+            mouse_mode: s.mouse_mode(),
             links: s
                 .hyperlink_spans()
                 .into_iter()
@@ -734,4 +738,39 @@ pub struct BlockGetParams {
     #[serde(default)]
     pub session: Option<String>,
     pub id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_from_screen_pane_carries_mouse_mode() {
+        let mut s = Screen::new(20, 3);
+        let f = Frame::from_screen_pane("main", 1, &s, 7);
+        assert_eq!(f.pane, 1);
+        assert_eq!(f.mouse_mode, 0);
+        s.feed(b"\x1b[?1000h\x1b[?1006h");
+        let f = Frame::from_screen_pane("main", 1, &s, 8);
+        assert_eq!(f.mouse_mode, 9, "1000+1006 bits must reach Frame");
+        s.feed(b"\x1b[?1002h\x1b[?1003h");
+        let f = Frame::from_screen_pane("main", 0, &s, 9);
+        assert_eq!(f.mouse_mode, 15);
+        s.feed(b"\x1bc");
+        let f = Frame::from_screen_pane("main", 0, &s, 10);
+        assert_eq!(f.mouse_mode, 0, "RIS clears mouse_mode in Frame");
+    }
+
+    #[test]
+    fn frame_mouse_mode_defaults_when_absent() {
+        // Old peers omitting `mouse_mode` must still deserialize (0).
+        let mut s = Screen::new(4, 2);
+        s.feed(b"\x1b[?1000h");
+        let f = Frame::from_screen_pane("main", 0, &s, 1);
+        let mut v = serde_json::to_value(&f).unwrap();
+        assert_eq!(v["mouse_mode"], serde_json::json!(1));
+        v.as_object_mut().unwrap().remove("mouse_mode");
+        let back: Frame = serde_json::from_value(v).unwrap();
+        assert_eq!(back.mouse_mode, 0);
+    }
 }

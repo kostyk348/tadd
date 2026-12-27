@@ -46,6 +46,57 @@ fn sgr_attributes_and_off() {
 }
 
 #[test]
+fn sgr_trailing_empty_params_ignored() {
+    // sanguis `sgr_empty_params_trailing`: `CSI 31;m` keeps SGR 31 (the
+    // trailing empty parameter is dropped, not treated as SGR 0).
+    let mut s = Screen::new(18, 1);
+    feed(&mut s, "\x1b[31;mred\x1b[;1mbold\x1b[mX");
+    assert_eq!(row(&s, 0), "redboldX");
+    let c = s.cells();
+    // "red": red fg, no bold.
+    assert_eq!(c[0].fg, Color::Indexed(1));
+    assert_eq!(c[0].attrs, 0);
+    // "bold": leading empty parameter is SGR 0 (fg back to default) + bold.
+    assert_eq!(c[3].fg, Color::Default);
+    assert_eq!(c[3].attrs & BOLD, BOLD);
+    // "X": plain `CSI m` still resets.
+    assert_eq!(c[7].fg, Color::Default);
+    assert_eq!(c[7].attrs, 0);
+}
+
+#[test]
+fn sgr_empty_param_forms() {
+    // `CSI ;m` = one empty (non-trailing) group -> SGR 0 (reset).
+    let mut s = Screen::new(10, 1);
+    feed(&mut s, "\x1b[31mA\x1b[;mB");
+    assert_eq!(s.cells()[0].fg, Color::Indexed(1));
+    assert_eq!(s.cells()[1].fg, Color::Default);
+
+    // `CSI 1;;31m` = 1, empty (-> 0), 31: bold, reset, then red: no bold.
+    let mut s = Screen::new(10, 1);
+    feed(&mut s, "\x1b[31mA\x1b[1;;31mB");
+    assert_eq!(s.cells()[0].fg, Color::Indexed(1));
+    assert_eq!(s.cells()[1].fg, Color::Indexed(1));
+    assert_eq!(s.cells()[1].attrs & BOLD, 0);
+    feed(&mut s, "\x1b[1mC");
+    assert_eq!(s.cells()[2].attrs & BOLD, BOLD);
+
+    // `CSI 31;;m`: trailing empty dropped, but the middle empty is SGR 0.
+    let mut s = Screen::new(10, 1);
+    feed(&mut s, "\x1b[1;31mA\x1b[32;;mB");
+    assert_eq!(s.cells()[0].fg, Color::Indexed(1));
+    assert_eq!(s.cells()[0].attrs & BOLD, BOLD);
+    assert_eq!(s.cells()[1].fg, Color::Default);
+    assert_eq!(s.cells()[1].attrs, 0);
+
+    // `CSI m` (no params) resets everything.
+    let mut s = Screen::new(10, 1);
+    feed(&mut s, "\x1b[1;31mA\x1b[mB");
+    assert_eq!(s.cells()[1].fg, Color::Default);
+    assert_eq!(s.cells()[1].attrs, 0);
+}
+
+#[test]
 fn sgr_256_color() {
     let mut s = Screen::new(10, 1);
     feed(&mut s, "\x1b[38;5;196mA\x1b[48;5;21mB");
@@ -402,6 +453,18 @@ fn decawm_off_overwrites_last_col() {
 }
 
 #[test]
+fn decawm_toggle_midline_keeps_pending_wrap() {
+    // sanguis `decawm_toggle_midline`: 5x2 input "ab\x1b[?7lcdefg\x1b[?7hhi".
+    // While autowrap is off the pending-wrap flag stays latched after the
+    // last column is written, so after `?7h` the next char wraps to row 2.
+    let mut s = Screen::new(5, 2);
+    feed(&mut s, "ab\x1b[?7lcdefg\x1b[?7hhi");
+    assert_eq!(row(&s, 0), "abcdg");
+    assert_eq!(row(&s, 1), "hi");
+    assert_eq!(s.cursor(), (1, 2));
+}
+
+#[test]
 fn scroll_on_wrap_pushes_scrollback() {
     let mut s = Screen::new(4, 1);
     feed(&mut s, "abcd");
@@ -533,11 +596,13 @@ fn dsr_5n_ok() {
 fn da1_and_da2() {
     let mut s = Screen::new(10, 5);
     feed(&mut s, "\x1b[c");
-    assert_eq!(s.take_responses(), b"\x1b[?62;1;6;2;18c");
+    assert_eq!(s.take_responses(), b"\x1b[?62;22c");
+    feed(&mut s, "\x1b[0c");
+    assert_eq!(s.take_responses(), b"\x1b[?62;22c");
     feed(&mut s, "\x1b[>c");
-    assert_eq!(s.take_responses(), b"\x1b[>0;276;0c");
+    assert_eq!(s.take_responses(), b"\x1b[>1;10;0c");
     feed(&mut s, "\x1b[>0c");
-    assert_eq!(s.take_responses(), b"\x1b[>0;276;0c");
+    assert_eq!(s.take_responses(), b"\x1b[>1;10;0c");
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +698,16 @@ fn mouse_mode_bitmask() {
     feed(&mut s, "\x1b[?1000l");
     assert_eq!(s.mouse_mode(), 14);
     feed(&mut s, "\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    assert_eq!(s.mouse_mode(), 0);
+    // RIS clears the mouse-reporting bits too.
+    feed(&mut s, "\x1b[?1000h\x1b[?1006h");
+    assert_eq!(s.mouse_mode(), 9);
+    feed(&mut s, "\x1bc");
+    assert_eq!(s.mouse_mode(), 0);
+    // Combined DECSET/DECRST in one sequence.
+    feed(&mut s, "\x1b[?1000;1006h");
+    assert_eq!(s.mouse_mode(), 9);
+    feed(&mut s, "\x1b[?1000;1006l");
     assert_eq!(s.mouse_mode(), 0);
 }
 
@@ -794,6 +869,40 @@ fn rep_repeats_last_char() {
 }
 
 #[test]
+fn rep_many_clamps_like_pkg_vt() {
+    // sanguis `rep_many_clamps`: 8x1, `a CSI 20 b`: clamped to 12 repeats
+    // (2*rows*cols=16, stepped down by cols until <= cap), so 13 chars total:
+    // one full line to scrollback, "aaaaa" left on screen.
+    let mut s = Screen::new(8, 1);
+    feed(&mut s, "a\x1b[20b");
+    assert_eq!(row(&s, 0), "aaaaa");
+    assert_eq!(s.cursor(), (0, 5));
+    assert_eq!(s.scrollback_len(), 1);
+    let sb = s.scrollback();
+    let line: String = sb[0].iter().map(|c| c.ch).collect();
+    assert_eq!(line, "aaaaaaaa");
+
+    // Boundary: at 2*rows*cols the count is honoured as-is.
+    let mut s = Screen::new(8, 1);
+    feed(&mut s, "a\x1b[16b");
+    assert_eq!(row(&s, 0), "a");
+    assert_eq!(s.scrollback_len(), 2);
+
+    // One over: steps down by cols to 9 repeats.
+    let mut s = Screen::new(8, 1);
+    feed(&mut s, "a\x1b[17b");
+    assert_eq!(row(&s, 0), "aa");
+    assert_eq!(s.scrollback_len(), 1);
+
+    // 5x2: cap 20; n=21 -> 16 repeats -> screen "aaaaa\naa", cursor (1,2).
+    let mut s = Screen::new(5, 2);
+    feed(&mut s, "a\x1b[21b");
+    assert_eq!(row(&s, 0), "aaaaa");
+    assert_eq!(row(&s, 1), "aa");
+    assert_eq!(s.cursor(), (1, 2));
+}
+
+#[test]
 fn dec_mode_set_reset_multiple_params() {
     let mut s = Screen::new(10, 2);
     feed(&mut s, "\x1b[?1;2004;25h");
@@ -813,12 +922,20 @@ fn dec_mode_set_reset_multiple_params() {
 #[test]
 fn reset_ris_clears_everything() {
     let mut s = Screen::new(6, 2);
+    feed(&mut s, "\x1b]2;win-title\x07\x1b]1;icon-title\x07\x1b]7;/tmp/wd\x1b\\");
     feed(&mut s, "abc\x1b[?1049hALT\x1b[1;31m\x1b[?1006h\x1b[?2004h");
     feed(&mut s, "\x1b[?1h");
     feed(&mut s, "\x1b[?1049l");
     feed(&mut s, "x\r\ny\r\nz");
+    assert_eq!(s.title(), "win-title");
+    assert_eq!(s.icon_title(), "icon-title");
+    assert_eq!(s.cwd(), Some("/tmp/wd"));
     assert!(s.scrollback_len() > 0);
     feed(&mut s, "\x1bc");
+    // RIS clears metadata too (sanguis `ris_clears_title_cwd`).
+    assert_eq!(s.title(), "");
+    assert_eq!(s.icon_title(), "");
+    assert_eq!(s.cwd(), None);
     assert!(!s.alt_screen());
     assert_eq!(s.text(), "\n");
     assert_eq!(s.cursor(), (0, 0));

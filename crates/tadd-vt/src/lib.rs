@@ -156,6 +156,10 @@ pub struct Screen {
     csi_cur: Vec<u32>,
     csi_val: u32,
     csi_param_seen: bool,
+    /// No digit/colon seen since the last `;`/start: the parameter currently
+    /// being built is empty. A trailing empty parameter (`CSI 31;m`) is
+    /// dropped at final-byte time, like xterm/pkg/vt.
+    csi_empty: bool,
     osc_buf: Vec<u8>,
     last_printed: Option<char>,
     cwd: Option<String>,
@@ -224,6 +228,7 @@ impl Screen {
             csi_cur: Vec::new(),
             csi_val: 0,
             csi_param_seen: false,
+            csi_empty: true,
             osc_buf: Vec::new(),
             last_printed: None,
             cwd: None,
@@ -401,6 +406,7 @@ impl Screen {
             0x30..=0x39 => {
                 if self.csi_inter.is_empty() {
                     self.csi_param_seen = true;
+                    self.csi_empty = false;
                     self.csi_val = self
                         .csi_val
                         .saturating_mul(10)
@@ -410,6 +416,7 @@ impl Screen {
             0x3a => {
                 if self.csi_inter.is_empty() {
                     self.csi_param_seen = true;
+                    self.csi_empty = false;
                     self.csi_push_val();
                 }
             }
@@ -422,6 +429,7 @@ impl Screen {
                         self.csi_groups.push(group);
                     }
                     self.csi_val = 0;
+                    self.csi_empty = true;
                 }
             }
             0x3c..=0x3f => {
@@ -447,7 +455,11 @@ impl Screen {
     }
 
     fn take_csi(&mut self) -> (u8, Vec<u8>, Vec<Vec<u32>>) {
-        if self.csi_param_seen {
+        if self.csi_param_seen && !self.csi_empty {
+            // A trailing empty parameter (`CSI 31;m`, `CSI 31;;m`) is not a
+            // parameter at all: xterm/pkg/vt ignore it instead of turning it
+            // into a 0 (which would reset SGR). Empty parameters before a
+            // following separator still become 0.
             self.csi_push_val();
             let group = std::mem::take(&mut self.csi_cur);
             if self.csi_groups.len() < 64 {
@@ -460,6 +472,7 @@ impl Screen {
         self.csi_private = 0;
         self.csi_val = 0;
         self.csi_param_seen = false;
+        self.csi_empty = true;
         self.csi_cur.clear();
         (private, inter, groups)
     }
@@ -471,6 +484,7 @@ impl Screen {
         self.csi_cur.clear();
         self.csi_val = 0;
         self.csi_param_seen = false;
+        self.csi_empty = true;
     }
 
     fn osc(&mut self, b: u8) {
@@ -823,7 +837,11 @@ impl Screen {
         let new_col = col + width;
         if new_col >= self.cols {
             self.cursor_col = self.cols - 1;
-            self.wrap_pending = self.autowrap;
+            // xterm/pkg/vt set the pending-wrap flag when a character lands
+            // in the last column, even with DECAWM off: the flag survives
+            // until the next print (which overwrites the last column while
+            // autowrap is off) or until DECAWM is turned back on.
+            self.wrap_pending = true;
         } else {
             self.cursor_col = new_col;
             self.wrap_pending = false;
@@ -1034,7 +1052,8 @@ impl Screen {
         match private {
             b'>' => {
                 if final_b == b'c' {
-                    self.responses.extend_from_slice(b"\x1b[>0;276;0c");
+                    // DA2: aligned with pkg/vt/xterm (VT220-class terminal id).
+                    self.responses.extend_from_slice(b"\x1b[>1;10;0c");
                 } else if final_b == b'u' {
                     // Kitty keyboard protocol: push flags and set them.
                     let flags = p(0).min(u16::MAX as u32) as u16;
@@ -1207,9 +1226,14 @@ impl Screen {
             b'b' => {
                 if let Some(c) = self.last_printed {
                     let mut n = p1(0);
-                    let cap = self.cols.saturating_mul(self.rows);
-                    if cap > 0 {
-                        n = n.min(cap);
+                    // pkg/vt clamp: at most 2*rows*cols repetitions, stepping
+                    // down by whole rows (cols) so the count stays aligned to
+                    // the row grid. Matches `rep_many_clamps` in sanguis.
+                    let cap = self.cols.saturating_mul(self.rows).saturating_mul(2);
+                    if cap > 0 && n > cap {
+                        let over = n - cap;
+                        let steps = (over + self.cols - 1) / self.cols;
+                        n = n.saturating_sub(steps.saturating_mul(self.cols));
                     }
                     for _ in 0..n {
                         self.put_char(c);
@@ -1250,9 +1274,9 @@ impl Screen {
                 }
             }
             b'c' => {
-                // DA1
+                // DA1: pkg/vt/xterm VT220 + ANSI color.
                 self.responses
-                    .extend_from_slice(b"\x1b[?62;1;6;2;18c");
+                    .extend_from_slice(b"\x1b[?62;22c");
             }
             b'g' => {
                 // TBC (ECMA-48/xterm): 0 = clear the tab stop at the cursor,
@@ -1315,10 +1339,10 @@ impl Screen {
         match mode {
             1 => self.app_cursor_keys = on,
             7 => {
+                // DECAWM. Toggling autowrap does not discard a pending wrap:
+                // pkg/vt/xterm keep it set from when autowrap was off, so the
+                // next print after `?7h` wraps to a new row.
                 self.autowrap = on;
-                if !on {
-                    self.wrap_pending = false;
-                }
             }
             6 => {
                 // DECOM: origin mode; cursor moves home within the margins.
@@ -2142,8 +2166,11 @@ impl Screen {
     }
     /// Hard reset (RIS): blanks, default pen, main screen, cursor home,
     /// modes default, alternate screen dropped, scrollback cleared, parser
-    /// state reset. Title and OSC 7/133 metadata are preserved.
+    /// state reset, and metadata cleared (title, icon title, OSC 7 cwd).
     pub fn reset(&mut self) {
+        self.title.clear();
+        self.icon_title.clear();
+        self.cwd = None;
         self.grid = vec![Cell::blank(); self.cols * self.rows];
         self.link_grid = vec![0; self.cols * self.rows];
         self.line_cont = vec![false; self.rows];
