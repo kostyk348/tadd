@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
@@ -23,14 +23,15 @@ use crate::blocks::{
 use crate::canvas::{render_canvas_into, CanvasCache, CanvasState, PanePreview};
 use crate::client::{ClientHandle, ClientMsg};
 use crate::copyview::{
-    cycle_bookmark, next_bookmark_name, toggle_cluster_broadcast, CopyView, LiveSelection,
-    SearchOverlay,
+    cycle_bookmark, next_bookmark_name, reset_selections_on_resize, toggle_cluster_broadcast,
+    CopyView, LiveSelection, SearchOverlay,
 };
 use crate::font::Font;
+use crate::ime::{ImeEvent, ImeOutcome, ImeState};
 use crate::keys::{encode_key_ex, is_prefix_key, prefix_command, PrefixCmd, KITTY_REPORT_EVENTS};
 use crate::layout::{
-    center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, hit_test, minimap_map,
-    minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
+    center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, geometry_changes, hit_test,
+    minimap_map, minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
 };
 use crate::render::Theme;
 
@@ -130,6 +131,8 @@ pub struct Model {
     live_sel: Option<LiveSelection>,
     /// S5: last computed hovered hyperlink cell (pane, row, col).
     hover_link: Option<(u32, usize, usize)>,
+    /// S6: basic IME state (enabled flag + preedit shown in the HUD).
+    ime: ImeState,
 }
 
 impl Model {
@@ -153,12 +156,15 @@ impl Model {
         if let Some(p) = self.focused().and_then(|id| self.pane(id)).cloned() {
             self.camera = center_on_pane(&p, w, h, self.base_cw, self.base_ch, self.camera.zoom);
             self.mark_camera_dirty();
+            // S6: a camera-fit changes the on-screen layout; stale selections go.
+            self.clear_selections();
         }
     }
 
     fn fit_all(&mut self, w: u32, h: u32) {
         self.camera = fit_all(&self.world.panes, w, h, self.base_cw, self.base_ch);
         self.mark_camera_dirty();
+        self.clear_selections();
     }
 
     fn zoom_to(&mut self, w: u32, h: u32, z: f32, at: Option<(f32, f32)>) {
@@ -167,12 +173,14 @@ impl Model {
             None => zoom_center(self.camera, w, h, self.base_cw, self.base_ch, z),
         };
         self.mark_camera_dirty();
+        self.clear_selections();
     }
 
     fn toggle_present(&mut self, w: u32, h: u32) {
         if let Some(p) = self.present.take() {
             self.camera = p.saved;
             self.mark_camera_dirty();
+            self.clear_selections();
             return;
         }
         let Some(id) = self.focused() else { return };
@@ -181,6 +189,22 @@ impl Model {
         self.present = Some(Present { pane: id, saved });
         self.camera = fit_pane(&pane, w, h, self.base_cw, self.base_ch);
         self.mark_camera_dirty();
+        self.clear_selections();
+    }
+
+    /// S6: drop all selections (layout/resize/camera-fit invalidated their
+    /// coordinates). The scroll view stays open; only its selection is cleared.
+    fn clear_selections(&mut self) {
+        self.live_sel = None;
+        if let Some(cv) = self.scroll.as_mut() {
+            cv.clear_selection();
+        }
+    }
+
+    /// S6: after a layout update, drop only selections belonging to panes
+    /// whose geometry changed, so selections on untouched panes survive.
+    fn reset_selections_for(&mut self, resized: &[u32]) {
+        reset_selections_on_resize(resized, &mut self.live_sel, &mut self.scroll);
     }
 
     fn focus_pane_local(&mut self, id: u32) {
@@ -316,6 +340,7 @@ impl App {
             next_ai_id: 1,
             live_sel: None,
             hover_link: None,
+            ime: ImeState::new(),
         };
         App {
             model,
@@ -371,6 +396,8 @@ impl App {
                 status: self.model.status_text(),
                 live_sel: self.model.live_sel.as_ref(),
                 hover_link,
+                ime_preedit: self.model.ime.preedit(),
+                ime_enabled: self.model.ime.is_enabled(),
             };
             render_canvas_into(&mut self.cache, &state, fw, fh, &mut self.pixels)
         };
@@ -401,10 +428,16 @@ impl App {
                 let (vw, vh) = self.window_size();
                 let server_cam = w.camera;
                 let focus_changed = self.model.world.focus != w.focus;
+                // S6: panes whose geometry (x/y/cols/rows) changed — selections
+                // on them carry stale coordinates and must be dropped.
+                let geometry = geometry_changes(&self.model.world.panes, &w.panes);
                 self.model.world = w;
                 if focus_changed {
                     // S5: a focus change resets the live-screen selection.
                     self.model.live_sel = None;
+                }
+                if !geometry.is_empty() {
+                    self.model.reset_selections_for(&geometry);
                 }
                 let ids: Vec<u32> = self.model.world.panes.iter().map(|p| p.id).collect();
                 self.model.frames.retain(|id, _| ids.contains(id));
@@ -487,6 +520,43 @@ impl App {
                 eprintln!("tadterm: daemon connection closed: {}", reason);
                 event_loop.exit();
             }
+        }
+    }
+
+    /// S6: basic IME events. Commit text goes to the focused pane through the
+    /// normal `input` RPC (UTF-8 bytes, empty ignored); preedit is only stored
+    /// for the HUD (never inserted into the PTY); Enabled/Disabled flips the
+    /// HUD indicator. Normal (non-IME) key input is untouched.
+    fn on_ime(&mut self, ev: ImeEvent) {
+        let in_search_input = self.model.search.as_ref().map(|o| o.input).unwrap_or(false);
+        let modal = self.model.help
+            || self.model.ai.is_some()
+            || self.model.card.is_some()
+            || self.model.blocks.is_some()
+            || self.model.scroll.is_some();
+        let out = self.model.ime.handle(ev);
+        if let ImeOutcome::Input(bytes) = out {
+            if in_search_input {
+                // Commit into the `/` query instead of the PTY.
+                if let Ok(s) = std::str::from_utf8(&bytes) {
+                    if let Some(ov) = self.model.search.as_mut() {
+                        for ch in s.chars() {
+                            if !ch.is_control() {
+                                ov.typed(ch);
+                            }
+                        }
+                    }
+                }
+            } else if !modal {
+                if let Some(fid) = self.model.focused() {
+                    if let Some(c) = &self.client {
+                        let _ = c.input(fid, &bytes);
+                    }
+                }
+            }
+        }
+        if let Some(st) = &self.win {
+            st.window.request_redraw();
         }
     }
 
@@ -630,6 +700,7 @@ impl App {
         self.model.camera = cam;
         self.model.camera_dirty_at = None;
         self.model.present = None;
+        self.model.clear_selections();
         if let Some(c) = &self.client {
             let _ = c.camera_set(cam.x, cam.y, cam.zoom);
         }
@@ -1805,6 +1876,8 @@ impl ApplicationHandler<UserEvent> for App {
             size: (fw, fh),
         });
         window_handle.request_redraw();
+        // S6: enable basic IME (commit/preedit events) for the window.
+        window_handle.set_ime_allowed(true);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -1839,11 +1912,24 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 st.size = (size.width, size.height);
                 // Window resize only changes viewport/HUD; pane geometry stays.
+                // S6: any on-screen layout change invalidates selection coords.
+                self.model.clear_selections();
                 st.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 if let Some(st) = &mut self.win {
                     st.mods = modifiers.state();
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                let ev = match ime {
+                    Ime::Enabled => Some(ImeEvent::Enabled),
+                    Ime::Disabled => Some(ImeEvent::Disabled),
+                    Ime::Commit(text) => Some(ImeEvent::Commit(text)),
+                    Ime::Preedit(text, _) => Some(ImeEvent::Preedit(text)),
+                };
+                if let Some(ev) = ev {
+                    self.on_ime(ev);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => self.on_key(event_loop, &event),

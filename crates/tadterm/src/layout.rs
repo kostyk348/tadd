@@ -585,6 +585,27 @@ impl MinimapMap {
     }
 }
 
+/// S6: pane ids whose geometry `(x, y, cols, rows)` differs between two pane
+/// lists (or that appear in only one of them). Used to drop stale selections
+/// after a pane resize / layout change.
+pub fn geometry_changes(old: &[PaneInfo], new: &[PaneInfo]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for p in new {
+        match old.iter().find(|o| o.id == p.id) {
+            Some(o) if o.x == p.x && o.y == p.y && o.cols == p.cols && o.rows == p.rows => {}
+            _ => out.push(p.id),
+        }
+    }
+    for o in old {
+        if !new.iter().any(|p| p.id == o.id) {
+            out.push(o.id);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -845,5 +866,31 @@ mod tests {
         let cy = v.cam.y - 1.0 + (HUD_H as f32 + (800.0 - HUD_H as f32) / 2.0 - HUD_H as f32) / v.cpy() as f32;
         let pc = pane_center(&p);
         assert!((cx - pc.0).abs() < 0.01 && (cy - pc.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn geometry_changes_detects_size_position_add_and_remove() {
+        let a = vec![pane(0, 0, 0, 80, 20), pane(1, 82, 0, 60, 20)];
+        // Identical worlds: nothing changed.
+        assert!(geometry_changes(&a, &a).is_empty());
+        // Pane 0 resized (cols/rows) -> only pane 0.
+        let b = vec![pane(0, 0, 0, 40, 20), pane(1, 82, 0, 60, 20)];
+        assert_eq!(geometry_changes(&a, &b), vec![0]);
+        // Pane 1 moved -> pane 1.
+        let c = vec![pane(0, 0, 0, 80, 20), pane(1, 82, 5, 60, 20)];
+        assert_eq!(geometry_changes(&a, &c), vec![1]);
+        // Removed pane is reported too.
+        let d = vec![pane(0, 0, 0, 80, 20)];
+        assert_eq!(geometry_changes(&a, &d), vec![1]);
+        // Added pane is reported; unchanged panes are not.
+        let e = vec![pane(0, 0, 0, 80, 20), pane(1, 82, 0, 60, 20), pane(2, 0, 22, 80, 10)];
+        assert_eq!(geometry_changes(&a, &e), vec![2]);
+        // Non-geometry fields (title/attention/cpu) do not count as changes.
+        let mut f = a.clone();
+        f[0].title = "renamed".into();
+        f[0].attention = true;
+        f[0].cpu_pct = 42.0;
+        f[1].alive = false;
+        assert!(geometry_changes(&a, &f).is_empty());
     }
 }

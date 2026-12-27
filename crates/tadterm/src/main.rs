@@ -231,6 +231,8 @@ fn write_canvas_shot(
         status: None,
         live_sel: None,
         hover_link: None,
+        ime_preedit: None,
+        ime_enabled: false,
     };
     let (w, h, px) = render_canvas(&mut cache, &st, SHOT_W, SHOT_H);
     write_ppm(out, w, h, &px).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;

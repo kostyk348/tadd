@@ -20,6 +20,7 @@ pub mod clipboard;
 pub mod copyview;
 pub mod demo;
 pub mod font;
+pub mod ime;
 pub mod keys;
 pub mod layout;
 pub mod links;

@@ -281,6 +281,10 @@ pub struct CanvasState<'a> {
     pub live_sel: Option<&'a crate::copyview::LiveSelection>,
     /// S5: `(pane, row, col)` cell under the cursor when it is a hyperlink.
     pub hover_link: Option<(u32, usize, usize)>,
+    /// S6: IME composition string (preedit), rendered in the HUD, never in the PTY.
+    pub ime_preedit: Option<&'a str>,
+    /// S6: IME was enabled for the window (`WindowEvent::Ime(Enabled)`).
+    pub ime_enabled: bool,
 }
 
 fn fill(buf: &mut [u32], w: u32, h: u32, x: i32, y: i32, rw: i32, rh: i32, color: u32) {
@@ -1003,6 +1007,9 @@ pub fn render_canvas_into(
     {
         let hf = cache.fonts.at(hud_font_px);
         let line = hud_line(st.world, st.stats, view.cam.zoom, st.frame_ms, &st.clock);
+        // S6: leave room for the optional IME badge at the right edge of the HUD.
+        let ime_tag = "IME";
+        let ime_w = if st.ime_enabled { ime_tag.chars().count() as i32 * hf.cell_w as i32 + 8 } else { 0 };
         draw_text(
             &mut buf,
             w,
@@ -1010,10 +1017,29 @@ pub fn render_canvas_into(
             &hf,
             8,
             ((HUD_H as i32 - hf.cell_h as i32) / 2).max(1),
-            w as i32 - 16,
+            w as i32 - 16 - ime_w,
             &line,
             hud_fg,
         );
+        if st.ime_enabled {
+            let ty = ((HUD_H as i32 - hf.cell_h as i32) / 2).max(1);
+            draw_text(&mut buf, w, h, &hf, w as i32 - ime_w + 4, ty, ime_w, ime_tag, amber);
+        }
+    }
+
+    // ---- S6: IME preedit (composition in progress): HUD hint, no PTY insert ----
+    if let Some(pre) = st.ime_preedit {
+        if !pre.is_empty() {
+            let pf = cache.fonts.at(13);
+            let max_chars = ((w as i32 - 24) / pf.cell_w.max(1) as i32).max(1) as usize;
+            let shown: String = format!("IME: {}", pre).chars().take(max_chars).collect();
+            let lw = shown.chars().count() as i32 * pf.cell_w as i32;
+            let shift = if st.prefix_pending { pf.cell_h as i32 + 8 } else { 0 };
+            let ly = h as i32 - pf.cell_h as i32 - 8 - shift;
+            fill(&mut buf, w, h, 6, ly - 2, lw + 8, pf.cell_h as i32 + 4, hud_bg);
+            stroke(&mut buf, w, h, Rect::new(6, ly - 2, lw + 8, pf.cell_h as i32 + 4), 1, amber);
+            draw_text(&mut buf, w, h, &pf, 10, ly, lw + 4, &shown, amber);
+        }
     }
 
     // ---- prefix status line (bottom-left) ----
@@ -1379,6 +1405,8 @@ mod tests {
             status: None,
             live_sel: None,
             hover_link: None,
+            ime_preedit: None,
+            ime_enabled: false,
         };
         let (w, h, px) = render_canvas(&mut cache, &st, 1200, 800);
         assert_eq!((w, h, px.len()), (1200, 800, 1200 * 800));
@@ -1430,6 +1458,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             let (_w, _h, px) = render_canvas(cache, &st, 1200, 800);
             px
@@ -1472,6 +1502,8 @@ mod tests {
             status: None,
             live_sel: None,
             hover_link: None,
+            ime_preedit: None,
+            ime_enabled: false,
         };
         let (_w, _h, c) = render_canvas(&mut cache, &st1, 1200, 800);
         assert_eq!(cache.thumbs_len(), 4);
@@ -1506,6 +1538,8 @@ mod tests {
             status: None,
             live_sel: None,
             hover_link: None,
+            ime_preedit: None,
+            ime_enabled: false,
         };
         let (_w, _h, px) = render_canvas(&mut cache, &st, 1200, 800);
         // Rig: odd rows are scanline-darkened; still nonzero content.
@@ -1544,6 +1578,8 @@ mod tests {
             status: None,
             live_sel: None,
             hover_link: None,
+            ime_preedit: None,
+            ime_enabled: false,
         };
         let (_, _, px) = render_canvas(&mut cache, &st, 1200, 800);
         let canvas_bg = shade(theme.bg, 0.72);
@@ -1576,6 +1612,8 @@ mod tests {
             status: None,
             live_sel: None,
             hover_link: None,
+            ime_preedit: None,
+            ime_enabled: false,
         };
         let (w, h, px2) = render_canvas(&mut cache, &st2, 1200, 800);
         assert_eq!((w, h), (1200, 800));
@@ -1670,6 +1708,8 @@ mod tests {
                 status,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1740,6 +1780,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1779,6 +1821,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -1850,6 +1894,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800)
         };
@@ -1955,6 +2001,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -2008,6 +2056,8 @@ mod tests {
                 status: None,
                 live_sel: None,
                 hover_link: None,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -2076,6 +2126,8 @@ mod tests {
                 status: None,
                 live_sel,
                 hover_link,
+                ime_preedit: None,
+                ime_enabled: false,
             };
             render_canvas(cache, &st, 1200, 800).2
         };
@@ -2096,5 +2148,53 @@ mod tests {
         for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete", "g ", "blocks", "rerun", "explain", "fix"] {
             assert!(text.contains(needle), "help missing {needle:?}");
         }
+    }
+
+    #[test]
+    fn ime_preedit_and_enabled_indicator_change_pixels() {
+        let Some(font) = font() else { return };
+        let theme = Theme::calm();
+        let (world, frames, stats) = state_parts();
+        let mut cache = CanvasCache::new(font);
+        let cam = Camera { x: 0.0, y: 0.0, zoom: 1.0 };
+        let mk = |cache: &mut CanvasCache, preedit: Option<&str>, enabled: bool| {
+            let st = CanvasState {
+                world: &world,
+                frames: &frames,
+                stats: Some(&stats),
+                camera: cam,
+                theme: &theme,
+                help: false,
+                prefix_pending: false,
+                frame_ms: 1.0,
+                clock: "20:15".into(),
+                preview: None,
+                scroll: None,
+                search: None,
+                blocks: None,
+                card: None,
+                ai: None,
+                status: None,
+                live_sel: None,
+                hover_link: None,
+                ime_preedit: preedit,
+                ime_enabled: enabled,
+            };
+            render_canvas(cache, &st, 1200, 800).2
+        };
+        let plain = mk(&mut cache, None, false);
+        let preedit = mk(&mut cache, Some("слово"), false);
+        assert_ne!(plain, preedit, "IME preedit must be drawn in the HUD");
+        // The preedit banner sits at the bottom-left (HUD itself unchanged).
+        let hud_plain: Vec<u32> = plain[..1200 * 28].to_vec();
+        let hud_pre: Vec<u32> = preedit[..1200 * 28].to_vec();
+        assert_eq!(hud_plain, hud_pre, "preedit must not touch the top HUD strip");
+        // Empty preedit renders exactly like no preedit.
+        assert_eq!(mk(&mut cache, Some(""), false), plain);
+        // The optional IME badge lives in the top HUD strip.
+        let enabled = mk(&mut cache, None, true);
+        assert_ne!(plain, enabled, "IME enabled indicator must change the HUD");
+        let hud_en: Vec<u32> = enabled[..1200 * 28].to_vec();
+        assert_ne!(hud_plain, hud_en);
     }
 }

@@ -611,6 +611,30 @@ pub fn cycle_bookmark(bookmarks: &[Bookmark], idx: usize) -> Option<(usize, &Boo
     Some(((i + 1) % bookmarks.len(), &bookmarks[i]))
 }
 
+/// S6: drop selection state whose coordinates belong to the old pane geometry.
+/// `resized` lists pane ids whose geometry changed (`layout::geometry_changes`).
+/// Returns `true` when anything was cleared. The scroll view itself stays open
+/// (re-entering `[` fetches a fresh snapshot with the daemon-side reflow); only
+/// its selection is dropped so stale columns are never highlighted or copied.
+pub fn reset_selections_on_resize(
+    resized: &[u32],
+    live: &mut Option<LiveSelection>,
+    scroll: &mut Option<CopyView>,
+) -> bool {
+    let mut cleared = false;
+    if live.map(|s| resized.contains(&s.pane)).unwrap_or(false) {
+        *live = None;
+        cleared = true;
+    }
+    if let Some(cv) = scroll.as_mut() {
+        if resized.contains(&cv.pane) && cv.selection.is_some() {
+            cv.clear_selection();
+            cleared = true;
+        }
+    }
+    cleared
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1145,44 @@ mod tests {
         let mut clip = LiveSelection::new(7, 0, 8);
         clip.update(1, 30);
         assert_eq!(clip.selected_text(&f), "Y\nij");
+    }
+
+    // ---- S6: selection reset on layout/resize change
+
+    #[test]
+    fn reset_selections_on_resize_clears_only_affected_panes() {
+        let mut live = Some(LiveSelection::new(1, 0, 2));
+        let mut cv = cv_with(20, 5);
+        cv.begin_selection(1, 0);
+        cv.update_selection(1, 3);
+        assert!(cv.selection.is_some());
+        let mut scroll = Some(cv);
+
+        // A resize of another pane leaves both selections alone.
+        assert!(!reset_selections_on_resize(&[0], &mut live, &mut scroll));
+        assert!(live.is_some());
+        assert!(scroll.as_ref().unwrap().selection.is_some());
+
+        // Resizing the live-selected pane drops the live selection only.
+        assert!(reset_selections_on_resize(&[1], &mut live, &mut scroll));
+        assert!(live.is_none());
+        assert!(scroll.as_ref().unwrap().selection.is_some());
+
+        // Resizing the scroll-view pane clears its selection and keeps the
+        // scroll view open (offset/lines intact); a live selection on another
+        // pane survives.
+        let mut live = Some(LiveSelection::new(1, 2, 1));
+        let before_offset = scroll.as_ref().unwrap().offset;
+        let before_total = scroll.as_ref().unwrap().total();
+        // pane id of `cv_with` is 3.
+        assert!(reset_selections_on_resize(&[3], &mut live, &mut scroll));
+        assert!(live.is_some(), "unaffected live selection must be kept");
+        let cv = scroll.as_ref().unwrap();
+        assert!(cv.selection.is_none(), "scroll selection must be cleared");
+        assert_eq!(cv.offset, before_offset);
+        assert_eq!(cv.total(), before_total);
+
+        // Idempotent: nothing left to clear once selections are gone.
+        assert!(!reset_selections_on_resize(&[3], &mut live, &mut scroll));
     }
 }

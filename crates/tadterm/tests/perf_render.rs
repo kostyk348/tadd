@@ -151,6 +151,8 @@ fn perf_canvas_render_median() {
         status: None,
         live_sel: None,
         hover_link: None,
+        ime_preedit: None,
+        ime_enabled: false,
     };
     let n = 9;
     // Warm caches (bodies rendered once).
