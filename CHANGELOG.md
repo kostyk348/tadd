@@ -1,5 +1,25 @@
 # CHANGELOG
 
+## 0.8.0 — S7: mouse reporting в приложения, kitty bit2, VT-паритет раунд 3
+
+* `tadd-vt`: RIS (`reset()`) чистит `title`, `icon_title`, `cwd`; хвостовой пустой SGR-параметр
+  игнорируется (`csi_empty` в CSI-парсере); DECAWM `?7l/?7h` не сбрасывает `wrap_pending`;
+  REP clamp выровнен по `pkg/vt` (`cap=2*rows*cols`, уменьшение шагами cols); DA1 `?62;22c`,
+  DA2 `>1;10;0c`; тесты на всё + `mouse_mode` в `Frame` (bits 1000/1002/1003/1006). 5 новых тестов
+  `vt_tests`, 2 proto-теста.
+* `tadterm`: **mouse reporting** (`mouse.rs`) — при `Frame.mouse_mode != 0` фокусной панели клики,
+  отпускания, колесо и (1002/1003) drag уходят в PTY: SGR (1006) `CSI < Cb;Cx;Cy M/m`, legacy X10
+  `CSI M Cb+32 Cx+32 Cy+32` (кламп 223), координаты 1-based в клетках панели, модификаторы
+  4/8/16, motion +32, wheel 64/65; `Shift`/`Alt`+drag — локальное выделение и `y`-копия;
+  при `mouse_mode==0` поведение S5 без изменений. **Kitty bit2** (report alternate keys):
+  Shift на ASCII-букве → `CSI base:shifted;mods u`. 10 новых unit-тестов (`tadterm` 123).
+* Скрипты: `scripts/smoke_s7.sh` (`SMOKE_S7 OK`), `scripts/e2e_s7.sh` (`E2E_S7 OK`: SGR-клик
+  `^[[<0;3;3M`/`m` и колесо `^[[<64;3;3M` в `cat -v`, Shift+drag→`y`=`MOUSE-TXT` без утечки
+  mouse-репорта, выключение режима, регресс s2..s6), `shots/s7-*.png`.
+* Доки: `docs/S7.md`, `docs/PARITY.md` (mouse reporting ✅, kitty bit2 ✅), README EN/RU.
+* Всего 299 тестов (vt 108, tadd 14, proto 3, tadterm 131, mcp 43); `SMOKE_S7 OK`, `E2E_S7 OK`,
+  `SMOKE_S6 OK`, `MCP TEST OK`.
+
 ## 0.7.0 — S6: reflow при ресайзе, базовый IME, fuzz, бюджеты, догфуд
 
 * `tadd-vt`: **reflow в `Screen::resize`** — флаги продолжения строк (`line_cont` / `scrollback_cont`),
