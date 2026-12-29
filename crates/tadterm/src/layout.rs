@@ -606,6 +606,34 @@ pub fn geometry_changes(old: &[PaneInfo], new: &[PaneInfo]) -> Vec<u32> {
     out
 }
 
+/// S8: after a split / new pane, make sure the new pane is visible in the
+/// viewport. In overview (`zoom < OVERVIEW_ZOOM`) the camera is kept as-is;
+/// a pane already fully inside the viewport (title row + body, below the HUD)
+/// also keeps the camera. Otherwise the camera is recentered on the pane at
+/// the current zoom (no zoom change).
+pub fn ensure_pane_visible(
+    pane: &PaneInfo,
+    w: u32,
+    h: u32,
+    cell_w: u32,
+    cell_h: u32,
+    base_px: f32,
+    cam: Camera,
+) -> Camera {
+    if cam.zoom < OVERVIEW_ZOOM {
+        return cam;
+    }
+    let view = View::new(w, h, cell_w, cell_h, base_px, cam);
+    let r = view.pane_full_rect(pane);
+    let top = HUD_H as i32;
+    let inside = r.x >= 0 && r.y >= top && r.right() <= w as i32 && r.bottom() <= h as i32;
+    if inside {
+        cam
+    } else {
+        center_on_pane(pane, w, h, cell_w, cell_h, cam.zoom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +894,49 @@ mod tests {
         let cy = v.cam.y - 1.0 + (HUD_H as f32 + (800.0 - HUD_H as f32) / 2.0 - HUD_H as f32) / v.cpy() as f32;
         let pc = pane_center(&p);
         assert!((cx - pc.0).abs() < 0.01 && (cy - pc.1).abs() < 0.01);
+    }
+
+    #[test]
+    fn ensure_pane_visible_centers_off_screen_pane_and_keeps_overview() {
+        let w = 1200;
+        let h = 800;
+        let (cw, ch) = (8, 16);
+        // Pane 0 at origin is fully visible at zoom 1 -> camera unchanged.
+        let p0 = pane(0, 0, 0, 80, 20);
+        let c0 = cam(0.0, 0.0, 1.0);
+        assert_eq!(ensure_pane_visible(&p0, w, h, cw, ch, 16.0, c0), c0);
+        // A split-right pane at x=81 sticks out past 1200 px at zoom 1 ->
+        // recentered on the pane, zoom unchanged, and fully inside afterwards.
+        let p1 = pane(1, 81, 0, 80, 20);
+        let c1 = ensure_pane_visible(&p1, w, h, cw, ch, 16.0, c0);
+        assert_eq!(c1.zoom, 1.0);
+        assert!(camera_diff(c1, c0));
+        let v = View::new(w, h, cw, ch, 16.0, c1);
+        let r = v.pane_full_rect(&p1);
+        assert!(r.x >= 0 && r.y >= HUD_H as i32, "{r:?}");
+        assert!(r.right() <= w as i32 && r.bottom() <= h as i32, "{r:?}");
+        // A pane below the window is also brought into view.
+        let p2 = pane(2, 0, 40, 80, 20);
+        let c2 = ensure_pane_visible(&p2, w, h, cw, ch, 16.0, c0);
+        let v2 = View::new(w, h, cw, ch, 16.0, c2);
+        let r2 = v2.pane_full_rect(&p2);
+        assert!(r2.y >= HUD_H as i32 && r2.bottom() <= h as i32, "{r2:?}");
+        assert_eq!(c2.zoom, 1.0);
+        // Overview (< 0.6): old behaviour, camera untouched even for an
+        // off-screen pane.
+        let ov = cam(0.0, 0.0, 0.5);
+        assert_eq!(ensure_pane_visible(&p1, w, h, cw, ch, 16.0, ov), ov);
+        // Zoom is kept when recentering at a non-1 zoom.
+        let z = cam(0.0, 0.0, 1.5);
+        let cz = ensure_pane_visible(&p1, w, h, cw, ch, 16.0, z);
+        assert_eq!(cz.zoom, 1.5);
+        let vz = View::new(w, h, cw, ch, 16.0, cz);
+        let rz = vz.pane_full_rect(&p1);
+        assert!(rz.x >= 0 && rz.right() <= w as i32, "{rz:?}");
+    }
+
+    fn camera_diff(a: Camera, b: Camera) -> bool {
+        (a.x - b.x).abs() > 1e-3 || (a.y - b.y).abs() > 1e-3 || (a.zoom - b.zoom).abs() > 1e-3
     }
 
     #[test]

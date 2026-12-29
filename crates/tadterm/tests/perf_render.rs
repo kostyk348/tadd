@@ -44,6 +44,8 @@ fn big_frame(cols: u16, rows: u16) -> Frame {
         mouse_mode: 0,
         cursor_shape: 0,
         kitty_flags: 0,
+        osc52: None,
+        osc52_seq: 0,
         links: Vec::new(),
         seq: 1,
         scrollback_len: 0,

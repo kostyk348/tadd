@@ -75,12 +75,19 @@ pub fn format_block_row(b: &BlockInfo, max_chars: usize) -> String {
 
 #[derive(Debug, Clone, Default)]
 pub struct BlocksOverlay {
+    /// Blocks currently listed (the result filtered by `filter`).
     pub blocks: Vec<BlockInfo>,
+    /// S8: unfiltered blocks from `blocks.list` (needed to re-apply/clear the filter).
+    pub all: Vec<BlockInfo>,
     pub total: usize,
     pub selected: usize,
     pub list_offset: usize,
     /// Error banner text (RPC failure): shown inside the overlay.
     pub error: Option<String>,
+    /// S8: substring filter over `cmd`/`id` (case-insensitive).
+    pub filter: String,
+    /// S8: true while typing the filter (`/`); printable keys edit it.
+    pub filter_input: bool,
 }
 
 impl BlocksOverlay {
@@ -93,12 +100,16 @@ impl BlocksOverlay {
             .position(|b| !b.cmd.trim().is_empty())
             .unwrap_or(0);
         let list_offset = selected.saturating_sub(BLOCKS_MAX_VISIBLE.saturating_sub(1));
+        let all = res.blocks;
         BlocksOverlay {
+            blocks: all.clone(),
+            all,
             total: res.total,
-            blocks: res.blocks,
             selected,
             list_offset,
             error: None,
+            filter: String::new(),
+            filter_input: false,
         }
     }
 
@@ -170,9 +181,90 @@ impl BlocksOverlay {
         (start, end)
     }
 
-    /// Footer `blocks K / total T`.
+    /// S8: enter filter input mode (`/`).
+    pub fn start_filter(&mut self) {
+        self.filter_input = true;
+    }
+
+    /// S8: does block `b` match the substring filter over `cmd`/`id`?
+    /// Case-insensitive; an empty filter matches everything.
+    pub fn matches_filter(b: &BlockInfo, filter: &str) -> bool {
+        if filter.is_empty() {
+            return true;
+        }
+        let f = filter.to_lowercase();
+        b.cmd.to_lowercase().contains(&f) || b.id.to_lowercase().contains(&f)
+    }
+
+    fn reapply_filter(&mut self) {
+        let keep_id = self.selected_block().map(|b| b.id.clone());
+        self.blocks = if self.filter.is_empty() {
+            self.all.clone()
+        } else {
+            self.all.iter().filter(|b| Self::matches_filter(b, &self.filter)).cloned().collect()
+        };
+        if self.blocks.is_empty() {
+            self.selected = 0;
+            self.list_offset = 0;
+            return;
+        }
+        let sel = keep_id
+            .and_then(|id| self.blocks.iter().position(|b| b.id == id))
+            .unwrap_or_else(|| {
+                if self.filter.is_empty() {
+                    self.blocks.iter().position(|b| !b.cmd.trim().is_empty()).unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+        self.selected = sel;
+        let max_off = self.blocks.len().saturating_sub(BLOCKS_MAX_VISIBLE);
+        let off = sel.saturating_sub(BLOCKS_MAX_VISIBLE.saturating_sub(1));
+        self.list_offset = off.min(max_off);
+    }
+
+    /// S8: append one typed character to the filter and re-filter live.
+    pub fn filter_typed(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        self.filter.push(ch);
+        self.reapply_filter();
+    }
+
+    /// S8: remove the last filter character.
+    pub fn filter_backspace(&mut self) {
+        if self.filter.pop().is_some() {
+            self.reapply_filter();
+        }
+    }
+
+    /// S8: clear the filter (Esc in filter) and leave filter input mode; the
+    /// overlay stays open with the full list restored.
+    pub fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.filter_input = false;
+        self.reapply_filter();
+    }
+
+    /// S8: set the filter directly (tests / scripts).
+    pub fn set_filter(&mut self, s: &str) {
+        self.filter = s.to_string();
+        self.reapply_filter();
+    }
+
+    /// Footer `blocks K / total T` (+ active filter).
     pub fn footer(&self) -> String {
-        format!("blocks {} / total {}", self.blocks.len(), self.total)
+        if self.filter.is_empty() {
+            format!("blocks {} / total {}", self.blocks.len(), self.total)
+        } else {
+            format!(
+                "blocks {} / total {} · filter \"{}\" · Esc clear",
+                self.blocks.len(),
+                self.total,
+                truncate_chars(&self.filter, 32)
+            )
+        }
     }
 }
 
@@ -653,6 +745,59 @@ mod tests {
         assert!(o.error.is_none());
         let o2 = overlay(3);
         assert_eq!(o2.selected, 0);
+    }
+
+    #[test]
+    fn blocks_overlay_filter_by_cmd_and_id_substring() {
+        let blocks = vec![
+            block("p0-b1", 0, "echo alpha"),
+            block("p0-b2", 0, "git status"),
+            block("p1-b3", 1, "cargo test"),
+            block("p0-b4", 0, "echo ALPHA-BETA"),
+        ];
+        let mut o = BlocksOverlay::from_result(BlocksResult { blocks, total: 4 });
+        assert_eq!(o.len(), 4);
+        // Case-insensitive substring over cmd, live while typing.
+        o.start_filter();
+        assert!(o.filter_input);
+        for ch in "alpha".chars() {
+            o.filter_typed(ch);
+        }
+        assert_eq!(o.filter, "alpha");
+        assert_eq!(o.len(), 2);
+        let ids: Vec<&str> = o.blocks.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, vec!["p0-b1", "p0-b4"]);
+        assert_eq!(o.selected_block().unwrap().id, "p0-b1");
+        assert!(o.footer().contains("blocks 2 / total 4"), "{}", o.footer());
+        assert!(o.footer().contains("filter \"alpha\""), "{}", o.footer());
+        // Backspace re-filters; filter by id substring.
+        o.filter_backspace();
+        assert_eq!(o.filter, "alph");
+        assert_eq!(o.len(), 2);
+        o.set_filter("p1-b3");
+        assert_eq!(o.len(), 1);
+        assert_eq!(o.selected_block().unwrap().id, "p1-b3");
+        // No match -> empty list, selection/offset reset, overlay still open.
+        o.set_filter("no-such-cmd");
+        assert_eq!(o.len(), 0);
+        assert_eq!((o.selected, o.list_offset), (0, 0));
+        assert_eq!(o.visible_range(), (0, 0));
+        assert!(o.filter_input, "filter mode is independent of matches");
+        // Esc in filter clears it (overlay stays open, full list restored).
+        o.clear_filter();
+        assert_eq!(o.filter, "");
+        assert!(!o.filter_input);
+        assert_eq!(o.len(), 4);
+        assert_eq!(o.footer(), "blocks 4 / total 4");
+        // Control chars are ignored; plain typing starts a filter too.
+        o.filter_typed('\n');
+        assert_eq!(o.filter, "");
+        o.start_filter();
+        for ch in "cargo".chars() {
+            o.filter_typed(ch);
+        }
+        assert_eq!(o.len(), 1);
+        assert_eq!(o.selected_block().unwrap().id, "p1-b3");
     }
 
     // ---- block card

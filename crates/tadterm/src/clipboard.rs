@@ -44,7 +44,7 @@ fn candidates(wayland: bool) -> Vec<(&'static str, &'static [&'static str])> {
     }
 }
 
-fn run_tool(bin: &Path, args: &[&str], text: &str) -> Result<(), String> {
+fn run_tool(bin: &Path, args: &[&str], data: &[u8]) -> Result<(), String> {
     // A concurrent fork in a multithreaded process can transiently hold the
     // script open for write (ETXTBSY); retry briefly before giving up.
     let mut child = {
@@ -71,7 +71,7 @@ fn run_tool(bin: &Path, args: &[&str], text: &str) -> Result<(), String> {
     };
     if let Some(mut stdin) = child.stdin.take() {
         // A tool may exit early; ignore the broken pipe and report its status.
-        let _ = stdin.write_all(text.as_bytes());
+        let _ = stdin.write_all(data);
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
@@ -81,8 +81,9 @@ fn run_tool(bin: &Path, args: &[&str], text: &str) -> Result<(), String> {
     }
 }
 
-/// Copy `text` using `PATH` and Wayland availability explicitly (testable).
-pub fn copy_with_env(text: &str, path_env: &str, wayland: bool) -> Result<String, String> {
+/// Copy raw bytes using `PATH` and Wayland availability explicitly (testable).
+/// Empty bytes clear the clipboard (the tool is invoked with empty stdin).
+pub fn copy_bytes_with_env(data: &[u8], path_env: &str, wayland: bool) -> Result<String, String> {
     let mut tried: Vec<String> = Vec::new();
     let mut found_any = false;
     for (prog, args) in candidates(wayland) {
@@ -90,7 +91,7 @@ pub fn copy_with_env(text: &str, path_env: &str, wayland: bool) -> Result<String
             continue;
         };
         found_any = true;
-        match run_tool(&bin, args, text) {
+        match run_tool(&bin, args, data) {
             Ok(()) => return Ok(prog.to_string()),
             Err(e) => tried.push(format!("{prog}: {e}")),
         }
@@ -101,13 +102,23 @@ pub fn copy_with_env(text: &str, path_env: &str, wayland: bool) -> Result<String
     Err(format!("clipboard: {} failed ({}) — {HINT}", if tried.len() == 1 { "tool" } else { "tools" }, tried.join("; ")))
 }
 
+/// Copy `text` using `PATH` and Wayland availability explicitly (testable).
+pub fn copy_with_env(text: &str, path_env: &str, wayland: bool) -> Result<String, String> {
+    copy_bytes_with_env(text.as_bytes(), path_env, wayland)
+}
+
 /// Copy `text` to the system clipboard; returns the tool name on success.
 pub fn copy_to_clipboard(text: &str) -> Result<String, String> {
+    copy_bytes_to_clipboard(text.as_bytes())
+}
+
+/// Copy raw bytes to the system clipboard (S8: OSC 52); returns the tool name.
+pub fn copy_bytes_to_clipboard(data: &[u8]) -> Result<String, String> {
     let path_env = std::env::var("PATH").unwrap_or_default();
     let wayland = std::env::var("WAYLAND_DISPLAY")
         .map(|v| !v.is_empty())
         .unwrap_or(false);
-    copy_with_env(text, &path_env, wayland)
+    copy_bytes_with_env(data, &path_env, wayland)
 }
 
 #[cfg(test)]
@@ -168,6 +179,20 @@ mod tests {
         // Without wayland, xclip is tried first and absent -> wl-copy still works as fallback.
         assert_eq!(copy_with_env("def", &path_env, false).unwrap(), "wl-copy");
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "def");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn copies_raw_bytes_and_empty_clears_clipboard() {
+        let d = tmpdir("bytes");
+        let out = d.join("clip.bin");
+        fake_tool(&d, "xclip", &out);
+        let path_env = d.to_string_lossy().to_string();
+        assert_eq!(copy_bytes_with_env(&[b'O', b'K', 0x00, 0xff], &path_env, false).unwrap(), "xclip");
+        assert_eq!(std::fs::read(&out).unwrap(), vec![b'O', b'K', 0x00, 0xff]);
+        // Empty data invokes the tool with empty stdin (clipboard clear).
+        assert_eq!(copy_bytes_with_env(b"", &path_env, false).unwrap(), "xclip");
+        assert_eq!(std::fs::read(&out).unwrap(), b"");
         let _ = std::fs::remove_dir_all(&d);
     }
 

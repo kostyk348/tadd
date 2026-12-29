@@ -84,6 +84,20 @@ impl CopyView {
         CopyView::new(pane, frame.cols, frame.rows, lines)
     }
 
+    /// S8: replace the content from a fresh snapshot (after a pane resize /
+    /// reflow) while keeping the scroll offset clamped to the new range. The
+    /// old selection/highlight are stale after a geometry change and cleared;
+    /// the scroll view itself stays open.
+    pub fn refresh_from_snapshot(&mut self, scrollback: &[Vec<CellDto>], frame: &Frame) {
+        let old_offset = self.offset;
+        self.lines = snapshot_lines(scrollback, frame);
+        self.cols = frame.cols;
+        self.rows = frame.rows;
+        self.highlight = None;
+        self.selection = None;
+        self.set_offset(old_offset);
+    }
+
     pub fn total(&self) -> usize {
         self.lines.len()
     }
@@ -316,6 +330,8 @@ impl CopyView {
             mouse_mode: 0,
             cursor_shape: 0,
             kitty_flags: 0,
+            osc52: None,
+            osc52_seq: 0,
             links: Vec::new(),
             seq,
             scrollback_len: 0,
@@ -672,6 +688,8 @@ mod tests {
             mouse_mode: 0,
             cursor_shape: 0,
             kitty_flags: 0,
+            osc52: None,
+            osc52_seq: 0,
             links: Vec::new(),
             seq: 1,
             scrollback_len: 10,
@@ -1186,5 +1204,38 @@ mod tests {
 
         // Idempotent: nothing left to clear once selections are gone.
         assert!(!reset_selections_on_resize(&[3], &mut live, &mut scroll));
+    }
+
+    // ---- S8: scroll view refresh after resize/reflow
+
+    #[test]
+    fn refresh_from_snapshot_keeps_clamped_offset_and_new_geometry() {
+        // Old view: 20 lines of 8 cols, 5 rows visible; offset 12, selection on.
+        let old_lines: Vec<Vec<CellDto>> = (0..20)
+            .map(|i| line_of(&format!("L{i}"), 8))
+            .collect();
+        let mut cv = CopyView::new(3, 8, 5, old_lines);
+        cv.set_offset(12);
+        cv.begin_selection(0, 0);
+        cv.update_selection(1, 2);
+        cv.highlight = Some(12);
+        // Fresh snapshot after widening to 12 cols and shrinking to 4 rows,
+        // with only 10 lines total: the old offset 12 clamps to 10-4 = 6.
+        let sb: Vec<Vec<CellDto>> = (0..6).map(|i| line_of(&format!("S{i}"), 12)).collect();
+        let f = frame_of(3, 12, 4);
+        cv.refresh_from_snapshot(&sb, &f);
+        assert_eq!((cv.cols, cv.rows), (12, 4));
+        assert_eq!(cv.total(), 10);
+        assert_eq!(cv.max_offset(), 6);
+        assert_eq!(cv.offset, 6, "old offset must clamp to the new max");
+        assert!(cv.lines.iter().all(|l| l.len() == 12));
+        assert!(cv.selection.is_none() && cv.highlight.is_none());
+        assert_eq!(cv.lines[0][0].ch, "S");
+        // When content grows, an in-range offset is preserved exactly.
+        cv.set_offset(2);
+        let sb2: Vec<Vec<CellDto>> = (0..30).map(|i| line_of(&format!("N{i}"), 12)).collect();
+        cv.refresh_from_snapshot(&sb2, &f);
+        assert_eq!(cv.total(), 34);
+        assert_eq!(cv.offset, 2, "in-range offset preserved");
     }
 }

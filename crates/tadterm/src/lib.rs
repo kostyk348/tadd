@@ -25,5 +25,6 @@ pub mod keys;
 pub mod layout;
 pub mod links;
 pub mod mouse;
+pub mod osc52;
 pub mod ppm;
 pub mod render;

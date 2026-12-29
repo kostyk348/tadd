@@ -524,7 +524,7 @@ const HELP_LINES: &[&str] = &[
     "  Tab / o    focus next pane by id (cycle)",
     "  [          scroll view / copy mode (j/k PgUp/PgDn g G, drag select, y copy, Esc)",
     "  /          search pane outputs (Enter search, j/k select, Enter jump, Esc)",
-    "  g          command blocks journal (j/k select, Enter card; r rerun, e explain, f fix)",
+    "  g          command blocks journal (/ filter cmd/id, j/k select, Enter card; r rerun, e explain, f fix)",
     "  s          sync/broadcast toggle for focused pane cluster (⇄ SYNC)",
     "  b / B      bookmark camera as bN / jump to next bookmark",
     "  u          undelete last closed pane",
@@ -1045,7 +1045,7 @@ pub fn render_canvas_into(
     // ---- prefix status line (bottom-left) ----
     if st.prefix_pending {
         let pf = cache.fonts.at(12);
-        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · [ scroll · / search · g blocks · s sync · b/B bookmark · u undelete · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
+        let hint = "PREFIX Ctrl+B · n/| split right · d/- split down · x close · hjkl focus · Tab/o next · [ scroll · / search · g blocks(/ filter) · s sync · b/B bookmark · u undelete · z present · c center · m fit all · 0 zoom 100% · Space zoom step · ? help · Esc cancel";
         let max_w = (w as i32 - 16).max(10);
         let shown: String = hint.chars().take((max_w / pf.cell_w.max(1) as i32).max(1) as usize).collect();
         let lw = shown.chars().count() as i32 * pf.cell_w as i32;
@@ -1258,6 +1258,19 @@ pub fn render_canvas_into(
         fill(&mut buf, w, h, bx, by, box_w, box_h, shade(theme.bg, 1.15));
         stroke(&mut buf, w, h, Rect::new(bx, by, box_w, box_h), 2, amber);
         let mut y = by + 8;
+        let header = if bl.filter_input {
+            format!(
+                "BLOCKS — filter: {}_ · type to filter · j/k/↑↓ select · Enter open · Esc clear",
+                bl.filter
+            )
+        } else if !bl.filter.is_empty() {
+            format!(
+                "BLOCKS — filter: {} · / edit · Enter open · Esc clear filter · q close",
+                bl.filter
+            )
+        } else {
+            "BLOCKS — command journal · / filter · j/k select · Enter open · Esc/q close".to_string()
+        };
         draw_text(
             &mut buf,
             w,
@@ -1266,7 +1279,7 @@ pub fn render_canvas_into(
             bx + 10,
             y,
             box_w - 20,
-            "BLOCKS — command journal · j/k select · Enter open · Esc/q close",
+            &header,
             amber,
         );
         y += lh;
@@ -1281,6 +1294,8 @@ pub fn render_canvas_into(
         if bl.blocks.is_empty() {
             let msg = if has_err {
                 "(no blocks)"
+            } else if !bl.filter.is_empty() {
+                "(no blocks match filter)"
             } else {
                 "(no blocks yet — source shell/tadd.fish in your shell)"
             };
@@ -2145,7 +2160,7 @@ mod tests {
     #[test]
     fn help_overlay_mentions_s2_keys() {
         let text = HELP_LINES.join("\n");
-        for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete", "g ", "blocks", "rerun", "explain", "fix"] {
+        for needle in ["[", "/", "search", "sync", "b / B", "bookmark", "undelete", "g ", "blocks", "filter", "cmd/id", "rerun", "explain", "fix"] {
             assert!(text.contains(needle), "help missing {needle:?}");
         }
     }

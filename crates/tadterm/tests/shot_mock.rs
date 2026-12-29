@@ -54,6 +54,8 @@ fn mock_frame(pane: u32, cols: usize, rows: usize, text: &str) -> Frame {
         mouse_mode: 0,
         cursor_shape: 0,
         kitty_flags: 0,
+        osc52: None,
+        osc52_seq: 0,
         links: Vec::new(),
         seq: 42 + pane as u64,
         scrollback_len: 0,

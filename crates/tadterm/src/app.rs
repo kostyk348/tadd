@@ -34,8 +34,9 @@ use crate::mouse::{
     MouseRoute,
 };
 use crate::layout::{
-    center_on_pane, cycle_focus, direction_focus, fit_all, fit_pane, geometry_changes, hit_test,
-    minimap_map, minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit, MIN_COLS, MIN_ROWS,
+    center_on_pane, cycle_focus, direction_focus, ensure_pane_visible, fit_all, fit_pane,
+    geometry_changes, hit_test, minimap_map, minimap_rect, next_zoom_step, zoom_at, zoom_center, Hit,
+    MIN_COLS, MIN_ROWS,
 };
 use crate::render::Theme;
 
@@ -144,6 +145,10 @@ pub struct Model {
     hover_mouse_cell: Option<(u32, usize, usize)>,
     /// S6: basic IME state (enabled flag + preedit shown in the HUD).
     ime: ImeState,
+    /// S8: pending split/pane-new request; used to bring the new pane into view.
+    pending_split: Option<Instant>,
+    /// S8: OSC 52 opt-in clipboard state (env + per-pane applied seq).
+    osc52: crate::osc52::Osc52State,
 }
 
 impl Model {
@@ -353,6 +358,8 @@ impl App {
             hover_link: None,
             hover_mouse_cell: None,
             ime: ImeState::new(),
+            pending_split: None,
+            osc52: crate::osc52::Osc52State::from_env(),
         };
         App {
             model,
@@ -431,6 +438,7 @@ impl App {
     fn on_msg(&mut self, event_loop: &ActiveEventLoop, msg: ClientMsg) {
         match msg {
             ClientMsg::Frame(f) => {
+                self.apply_osc52(&f);
                 self.model.frames.insert(f.pane, f);
                 if let Some(st) = &self.win {
                     st.window.request_redraw();
@@ -440,6 +448,10 @@ impl App {
                 let (vw, vh) = self.window_size();
                 let server_cam = w.camera;
                 let focus_changed = self.model.world.focus != w.focus;
+                // S8: new panes in this layout (split / pane.new) and changed geometry.
+                let old_ids: Vec<u32> = self.model.world.panes.iter().map(|p| p.id).collect();
+                let new_panes: Vec<PaneInfo> =
+                    w.panes.iter().filter(|p| !old_ids.contains(&p.id)).cloned().collect();
                 // S6: panes whose geometry (x/y/cols/rows) changed — selections
                 // on them carry stale coordinates and must be dropped.
                 let geometry = geometry_changes(&self.model.world.panes, &w.panes);
@@ -456,6 +468,15 @@ impl App {
                 if let Some(cv) = &self.model.scroll {
                     if !ids.contains(&cv.pane) {
                         self.model.scroll = None;
+                    }
+                }
+                // S8: the open scroll view follows its pane's geometry changes
+                // (resize/reflow): re-fetch the snapshot, keep offset clamped,
+                // stay open.
+                if let Some(cv) = &self.model.scroll {
+                    if geometry.contains(&cv.pane) {
+                        let pane = cv.pane;
+                        self.refresh_scroll(pane);
                     }
                 }
                 if let Some(sel) = &self.model.live_sel {
@@ -494,6 +515,45 @@ impl App {
                         self.model.camera = pres.saved;
                         self.model.present = None;
                     }
+                }
+                // S8: after a split/pane-new requested from the client, bring
+                // the new pane into view at the current zoom (overview is left
+                // alone by `ensure_pane_visible`).
+                if !new_panes.is_empty() {
+                    let recent = self
+                        .model
+                        .pending_split
+                        .map(|t| t.elapsed() < Duration::from_secs(5))
+                        .unwrap_or(false);
+                    if recent && self.model.drag.is_none() && self.model.present.is_none() {
+                        let focus = self.model.world.focus;
+                        let target = new_panes
+                            .iter()
+                            .find(|p| Some(p.id) == focus)
+                            .unwrap_or(&new_panes[0]);
+                        let cam = ensure_pane_visible(
+                            target,
+                            vw,
+                            vh,
+                            self.model.base_cw,
+                            self.model.base_ch,
+                            self.model.base_px,
+                            self.model.camera,
+                        );
+                        if camera_differs(&cam, &self.model.camera) {
+                            self.model.camera = cam;
+                            self.model.mark_camera_dirty();
+                            self.model.clear_selections();
+                        }
+                    }
+                    self.model.pending_split = None;
+                } else if self
+                    .model
+                    .pending_split
+                    .map(|t| t.elapsed() > Duration::from_secs(5))
+                    .unwrap_or(false)
+                {
+                    self.model.pending_split = None;
                 }
                 if let Some(st) = &self.win {
                     st.window.request_redraw();
@@ -535,7 +595,32 @@ impl App {
         }
     }
 
-    /// S6: basic IME events. Commit text goes to the focused pane through the
+    /// S8: apply a pane's OSC 52 clipboard payload on frame updates only (scroll
+    /// view frames are synthetic and never come through here). Opt-in via
+    /// `TADD_OSC52=1`; each new `osc52_seq` per pane is applied once. Base64
+    /// errors or clipboard tool failures go to the bottom-left status banner.
+    fn apply_osc52(&mut self, f: &Frame) {
+        if !self.model.osc52.enabled() {
+            return;
+        }
+        let Some(clip) = f.osc52.as_ref() else { return };
+        if !self.model.osc52.accept(f.pane, f.osc52_seq) {
+            return;
+        }
+        match crate::osc52::decode_base64(&clip.data) {
+            Ok(bytes) => match crate::clipboard::copy_bytes_to_clipboard(&bytes) {
+                Ok(tool) => self.model.set_status(format!(
+                    "OSC 52: {} bytes -> clipboard via {}",
+                    bytes.len(),
+                    tool
+                )),
+                Err(e) => self.model.set_status(format!("OSC 52: {e}")),
+            },
+            Err(e) => self.model.set_status(format!("OSC 52: {e}")),
+        }
+    }
+
+    /// S8: basic IME events. Commit text goes to the focused pane through the
     /// normal `input` RPC (UTF-8 bytes, empty ignored); preedit is only stored
     /// for the HUD (never inserted into the PTY); Enabled/Disabled flips the
     /// HUD indicator. Normal (non-IME) key input is untouched.
@@ -595,6 +680,33 @@ impl App {
             self.model.scroll = Some(CopyView::from_snapshot(pane, &[], &frame));
             self.model.search = None;
             self.model.prefix_pending = false;
+        }
+    }
+
+    /// S8: refresh the open scroll view after its pane's geometry changed
+    /// (resize/reflow): re-fetch `snapshot(pane, scrollback=true)` and keep the
+    /// scroll offset clamped; the view stays open.
+    fn refresh_scroll(&mut self, pane: u32) {
+        if self.client.is_some() {
+            match self.client.as_ref().map(|c| c.snapshot(pane, true)) {
+                Some(Ok(s)) => {
+                    if let Some(cv) = self.model.scroll.as_mut() {
+                        if cv.pane == pane {
+                            cv.refresh_from_snapshot(&s.scrollback, &s.frame);
+                        }
+                    }
+                }
+                Some(Err(e)) => self.model.set_status(format!("scroll refresh: {e}")),
+                None => {}
+            }
+            return;
+        }
+        if let Some(frame) = self.model.frames.get(&pane).cloned() {
+            if let Some(cv) = self.model.scroll.as_mut() {
+                if cv.pane == pane {
+                    cv.refresh_from_snapshot(&[], &frame);
+                }
+            }
         }
     }
 
@@ -738,7 +850,10 @@ impl App {
                 });
                 if let Some(c) = &self.client {
                     let dir = if matches!(cmd, PrefixCmd::SplitRight) { "right" } else { "down" };
-                    let _ = c.split(near, dir);
+                    if c.split(near, dir).is_ok() {
+                        // S8: keep the new pane in view when the layout arrives.
+                        self.model.pending_split = Some(Instant::now());
+                    }
                 }
             }
             PrefixCmd::Close => {
@@ -905,7 +1020,10 @@ impl App {
         }
     }
 
-    /// Keys while the blocks journal overlay is active.
+    /// Keys while the blocks journal overlay is active. S8: `/` (or typing a
+    /// non-navigation character) starts a substring filter over cmd/id; in
+    /// filter input printable keys edit it, Backspace deletes, Esc clears the
+    /// filter (overlay stays open), Enter opens the selected block as before.
     fn blocks_key(&mut self, event: &winit::event::KeyEvent) -> bool {
         if self.model.blocks.is_none() {
             return false;
@@ -913,19 +1031,66 @@ impl App {
         let mut open_id: Option<String> = None;
         let mut close = false;
         if let Some(ov) = self.model.blocks.as_mut() {
+            let filtering = ov.filter_input;
             match &event.logical_key {
-                Key::Named(NamedKey::Escape) => close = true,
+                Key::Named(NamedKey::Escape) => {
+                    if ov.filter_input || !ov.filter.is_empty() {
+                        ov.clear_filter();
+                    } else {
+                        close = true;
+                    }
+                }
+                _ if filtering => match &event.logical_key {
+                    Key::Named(NamedKey::Backspace) => ov.filter_backspace(),
+                    Key::Named(NamedKey::Enter) => {
+                        open_id = ov.selected_block().map(|b| b.id.clone());
+                        ov.filter_input = false;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => ov.move_selection(1),
+                    Key::Named(NamedKey::ArrowUp) => ov.move_selection(-1),
+                    Key::Named(NamedKey::PageDown) => {
+                        ov.move_selection(BLOCKS_MAX_VISIBLE as i32)
+                    }
+                    Key::Named(NamedKey::PageUp) => {
+                        ov.move_selection(-(BLOCKS_MAX_VISIBLE as i32))
+                    }
+                    Key::Named(NamedKey::Space) => ov.filter_typed(' '),
+                    _ => {
+                        let text = event
+                            .text
+                            .as_ref()
+                            .map(|s| s.to_string())
+                            .or_else(|| match &event.logical_key {
+                                Key::Character(s) => Some(s.to_string()),
+                                _ => None,
+                            });
+                        if let Some(t) = text {
+                            for ch in t.chars() {
+                                ov.filter_typed(ch);
+                            }
+                        }
+                    }
+                },
                 Key::Character(s) if s == "q" => close = true,
                 Key::Named(NamedKey::ArrowDown) => ov.move_selection(1),
                 Key::Named(NamedKey::ArrowUp) => ov.move_selection(-1),
                 Key::Named(NamedKey::PageDown) => ov.move_selection(BLOCKS_MAX_VISIBLE as i32),
                 Key::Named(NamedKey::PageUp) => ov.move_selection(-(BLOCKS_MAX_VISIBLE as i32)),
+                Key::Character(s) if s == "/" => ov.start_filter(),
                 Key::Character(s) if s == "j" => ov.move_selection(1),
                 Key::Character(s) if s == "k" => ov.move_selection(-1),
                 Key::Character(s) if s == "g" => ov.to_top(),
                 Key::Character(s) if s == "G" => ov.to_bottom(),
                 Key::Named(NamedKey::Enter) => {
                     open_id = ov.selected_block().map(|b| b.id.clone());
+                }
+                Key::Character(s) if !s.is_empty() => {
+                    // S8: "or start typing" — non-navigation chars open the
+                    // filter and become its first characters.
+                    ov.start_filter();
+                    for ch in s.chars() {
+                        ov.filter_typed(ch);
+                    }
                 }
                 _ => {}
             }
