@@ -148,6 +148,13 @@ pub struct LinkSpan {
     pub uri: String,
 }
 
+/// OSC 52 clipboard payload captured by the terminal (`data` is base64 as sent).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct Osc52ClipDto {
+    pub target: String,
+    pub data: String,
+}
+
 /// Full screen image of one pane.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Frame {
@@ -176,6 +183,12 @@ pub struct Frame {
     /// Mouse reporting mode bits (DECSET 1000/1002/1003 -> bits 1/2/4, 1006 SGR -> bit 8).
     #[serde(default)]
     pub mouse_mode: u16,
+    /// Last accepted OSC 52 clipboard set (client applies it only with TADD_OSC52=1).
+    #[serde(default)]
+    pub osc52: Option<Osc52ClipDto>,
+    /// Monotonic counter of accepted OSC 52 sets (cleared by RIS).
+    #[serde(default)]
+    pub osc52_seq: u64,
     pub seq: u64,
     pub scrollback_len: u32,
     /// rows*cols cells, row-major
@@ -204,6 +217,11 @@ impl Frame {
             cursor_shape: s.cursor_shape(),
             kitty_flags: s.kitty_flags(),
             mouse_mode: s.mouse_mode(),
+            osc52: s.osc52().map(|c| Osc52ClipDto {
+                target: c.target.clone(),
+                data: c.data.clone(),
+            }),
+            osc52_seq: s.osc52_seq(),
             links: s
                 .hyperlink_spans()
                 .into_iter()
@@ -772,5 +790,61 @@ mod tests {
         v.as_object_mut().unwrap().remove("mouse_mode");
         let back: Frame = serde_json::from_value(v).unwrap();
         assert_eq!(back.mouse_mode, 0);
+    }
+
+    #[test]
+    fn frame_from_screen_pane_carries_osc52() {
+        let mut s = Screen::new(20, 3);
+        let f = Frame::from_screen_pane("main", 1, &s, 7);
+        assert!(f.osc52.is_none());
+        assert_eq!(f.osc52_seq, 0);
+
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        let f = Frame::from_screen_pane("main", 1, &s, 8);
+        assert_eq!(
+            f.osc52,
+            Some(Osc52ClipDto { target: "c".into(), data: "SGVsbG8=".into() })
+        );
+        assert_eq!(f.osc52_seq, 1);
+
+        s.feed(b"\x1b]52;p;V29ybGQ=\x07");
+        let f = Frame::from_screen_pane("main", 1, &s, 9);
+        assert_eq!(
+            f.osc52,
+            Some(Osc52ClipDto { target: "p".into(), data: "V29ybGQ=".into() })
+        );
+        assert_eq!(f.osc52_seq, 2);
+
+        s.feed(b"\x1b]52;c;\x07");
+        let f = Frame::from_screen_pane("main", 1, &s, 10);
+        assert_eq!(
+            f.osc52,
+            Some(Osc52ClipDto { target: "c".into(), data: String::new() })
+        );
+        assert_eq!(f.osc52_seq, 3);
+
+        s.feed(b"\x1bc");
+        let f = Frame::from_screen_pane("main", 1, &s, 11);
+        assert!(f.osc52.is_none(), "RIS clears osc52 in Frame");
+        assert_eq!(f.osc52_seq, 0, "RIS resets osc52_seq in Frame");
+    }
+
+    #[test]
+    fn frame_osc52_defaults_when_absent() {
+        let mut s = Screen::new(4, 2);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        let f = Frame::from_screen_pane("main", 0, &s, 1);
+        let mut v = serde_json::to_value(&f).unwrap();
+        assert_eq!(
+            v["osc52"],
+            serde_json::json!({"target": "c", "data": "SGVsbG8="})
+        );
+        assert_eq!(v["osc52_seq"], serde_json::json!(1));
+        // Old peers omitting both fields must still deserialize.
+        v.as_object_mut().unwrap().remove("osc52");
+        v.as_object_mut().unwrap().remove("osc52_seq");
+        let back: Frame = serde_json::from_value(v).unwrap();
+        assert!(back.osc52.is_none());
+        assert_eq!(back.osc52_seq, 0);
     }
 }

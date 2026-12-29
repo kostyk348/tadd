@@ -86,6 +86,14 @@ enum State {
     DcsEsc,
 }
 
+/// Last accepted OSC 52 clipboard set (`52;Pc;Pd`). `data` is the base64
+/// payload exactly as received (opaque, not decoded), empty = clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc52Clip {
+    pub target: String,
+    pub data: String,
+}
+
 /// One OSC 133 shell-integration marker, e.g. `A` (prompt start), `B;cmd=ls`
 /// (command start), `C` (output start), `D;0` (command finished) or `P;...`
 /// (arbitrary property marker).
@@ -185,6 +193,11 @@ pub struct Screen {
     line_cont: Vec<bool>,
     /// Currently open OSC 8 hyperlink id (0 = none).
     cur_link: u32,
+    /// Last accepted OSC 52 clipboard set (`None` until the pane sets one).
+    osc52: Option<Osc52Clip>,
+    /// Monotonic counter of accepted OSC 52 sets (never bumped by queries or
+    /// malformed input; reset to 0 by RIS).
+    osc52_seq: u64,
 }
 
 impl Screen {
@@ -245,6 +258,8 @@ impl Screen {
             link_grid: vec![0; cols * rows],
             line_cont: vec![false; rows],
             cur_link: 0,
+            osc52: None,
+            osc52_seq: 0,
         }
     }
 
@@ -537,7 +552,7 @@ impl Screen {
             "1" => self.icon_title = rest.to_string(),
             "7" => self.cwd = Some(parse_osc7(rest)),
             "8" => self.apply_osc8(rest),
-            "52" => {} // clipboard: ignored for safety
+            "52" => self.apply_osc52(rest),
             "133" => {
                 self.last_osc133 = Some(rest.to_string());
                 self.push_osc133(rest);
@@ -576,6 +591,29 @@ impl Screen {
             }
         };
         self.cur_link = id;
+    }
+
+    /// OSC 52: `Pc;Pd`. Only targets `c` (clipboard) and `p` (primary) are
+    /// accepted; `Pd` is base64 kept verbatim (empty = clear). The query form
+    /// (`Pd` = `?`) is ignored without storing anything or sending a reply;
+    /// other targets and malformed / non-base64 payloads leave the previous
+    /// `osc52` untouched (secure by default).
+    fn apply_osc52(&mut self, rest: &str) {
+        let (pc, data) = match rest.split_once(';') {
+            Some(parts) => parts,
+            None => return,
+        };
+        if pc != "c" && pc != "p" {
+            return;
+        }
+        if data == "?" {
+            return;
+        }
+        if !is_base64_payload(data) {
+            return;
+        }
+        self.osc52 = Some(Osc52Clip { target: pc.to_string(), data: data.to_string() });
+        self.osc52_seq = self.osc52_seq.saturating_add(1);
     }
 
     /// All OSC 8 hyperlink runs on the visible screen, row-major: consecutive cells
@@ -2101,6 +2139,16 @@ impl Screen {
     pub fn synchronized_output(&self) -> bool {
         self.sync_output
     }
+
+    /// Last accepted OSC 52 clipboard set (`None` until one arrives or after RIS).
+    pub fn osc52(&self) -> Option<&Osc52Clip> {
+        self.osc52.as_ref()
+    }
+
+    /// Number of accepted OSC 52 sets since creation (reset to 0 by RIS).
+    pub fn osc52_seq(&self) -> u64 {
+        self.osc52_seq
+    }
     /// Pending reply bytes to write back to the PTY (DA, DSR, …).
     pub fn take_responses(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.responses)
@@ -2179,6 +2227,8 @@ impl Screen {
         self.kitty_stack.clear();
         self.kitty_flags = 0;
         self.cursor_shape = 0;
+        self.osc52 = None;
+        self.osc52_seq = 0;
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.cursor_visible = true;
@@ -2220,6 +2270,30 @@ fn set_bit(mask: &mut u16, bit: u16, on: bool) {
     } else {
         *mask &= !bit;
     }
+}
+
+/// True when `s` is syntactically valid base64 (empty allowed: it means clear).
+/// Padding is optional only for the empty string; an unpadded non-empty
+/// payload is rejected as malformed.
+fn is_base64_payload(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if s.len() % 4 != 0 {
+        return false;
+    }
+    let eq = s.find('=').unwrap_or(s.len());
+    if s.len() - eq > 2 {
+        return false;
+    }
+    let body = &s.as_bytes()[..eq];
+    if !body
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return false;
+    }
+    s.as_bytes()[eq..].iter().all(|&b| b == b'=')
 }
 
 fn parse_osc7(rest: &str) -> String {
@@ -2479,5 +2553,118 @@ mod osc133_tests {
         feed(&mut s, b"\\");
         let evs = s.take_osc133();
         assert_eq!(evs, vec![Osc133 { kind: 'D', payload: "42".into() }]);
+    }
+}
+
+#[cfg(test)]
+mod osc52_tests {
+    use super::*;
+
+    #[test]
+    fn osc52_valid_clipboard_set() {
+        let mut s = Screen::new(20, 3);
+        assert!(s.osc52().is_none());
+        assert_eq!(s.osc52_seq(), 0);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        assert_eq!(
+            s.osc52(),
+            Some(&Osc52Clip { target: "c".into(), data: "SGVsbG8=".into() })
+        );
+        assert_eq!(s.osc52_seq(), 1);
+        assert!(s.take_responses().is_empty(), "set produces no reply");
+    }
+
+    #[test]
+    fn osc52_primary_target_is_accepted() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;p;T1NDNTI=\x1b\\");
+        assert_eq!(
+            s.osc52(),
+            Some(&Osc52Clip { target: "p".into(), data: "T1NDNTI=".into() })
+        );
+        assert_eq!(s.osc52_seq(), 1);
+    }
+
+    #[test]
+    fn osc52_empty_data_is_clear_and_bumps_seq() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        s.feed(b"\x1b]52;c;\x07");
+        assert_eq!(s.osc52(), Some(&Osc52Clip { target: "c".into(), data: String::new() }));
+        assert_eq!(s.osc52_seq(), 2);
+    }
+
+    #[test]
+    fn osc52_query_is_ignored_without_reply() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;?\x07");
+        assert!(s.osc52().is_none());
+        assert_eq!(s.osc52_seq(), 0);
+        assert!(s.take_responses().is_empty(), "query must not reply");
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        s.feed(b"\x1b]52;c;?\x07");
+        assert_eq!(
+            s.osc52(),
+            Some(&Osc52Clip { target: "c".into(), data: "SGVsbG8=".into() })
+        );
+        assert_eq!(s.osc52_seq(), 1, "query does not bump seq");
+        assert!(s.take_responses().is_empty());
+    }
+
+    #[test]
+    fn osc52_garbage_does_not_replace_previous() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        let before = s.osc52().cloned();
+        assert_eq!(s.osc52_seq(), 1);
+        // Not base64 / malformed / unsupported target / no separator.
+        s.feed(b"\x1b]52;c;!!!not base64\x07");
+        s.feed(b"\x1b]52;c;abc\x07");
+        s.feed(b"\x1b]52;x;SGVsbG8=\x07");
+        s.feed(b"\x1b]52;c\x07");
+        s.feed(b"\x1b]52;c;AAAA====\x07");
+        assert_eq!(s.osc52(), before.as_ref(), "previous OSC 52 survives garbage");
+        assert_eq!(s.osc52_seq(), 1, "garbage does not bump seq");
+        s.feed(b"ok");
+        assert_eq!(s.row_text(0), "ok", "screen keeps working after garbage");
+    }
+
+    #[test]
+    fn osc52_seq_increments_per_set() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        s.feed(b"\x1b]52;c;V29ybGQ=\x07");
+        assert_eq!(s.osc52_seq(), 2);
+        assert_eq!(
+            s.osc52(),
+            Some(&Osc52Clip { target: "c".into(), data: "V29ybGQ=".into() })
+        );
+    }
+
+    #[test]
+    fn osc52_reset_by_ris() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;SGVsbG8=\x07");
+        assert_eq!(s.osc52_seq(), 1);
+        s.feed(b"\x1bc");
+        assert!(s.osc52().is_none(), "RIS clears osc52");
+        assert_eq!(s.osc52_seq(), 0, "RIS resets osc52_seq");
+        s.feed(b"\x1b]52;c;T1NDNTI=\x07");
+        assert_eq!(s.osc52_seq(), 1, "seq restarts after RIS");
+    }
+
+    #[test]
+    fn osc52_split_across_feeds_and_st_terminator() {
+        let mut s = Screen::new(20, 3);
+        s.feed(b"\x1b]52;c;SGVs");
+        assert!(s.osc52().is_none());
+        s.feed(b"bG8=\x1b");
+        assert!(s.osc52().is_none());
+        s.feed(b"\\");
+        assert_eq!(
+            s.osc52(),
+            Some(&Osc52Clip { target: "c".into(), data: "SGVsbG8=".into() })
+        );
+        assert_eq!(s.osc52_seq(), 1);
     }
 }
