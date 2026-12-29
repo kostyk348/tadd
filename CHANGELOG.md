@@ -1,5 +1,27 @@
 # CHANGELOG
 
+## 0.9.0 — S8: OSC 52 opt-in, refresh scroll view, фильтр журнала блоков, split-камера
+
+* `tadd-vt`: `Osc52Clip { target, data }` + `Screen::osc52()` / `osc52_seq()`; парсинг `OSC 52 ; Pc ; Pd`
+  (цели `c`/`p`, пустой `data` = очистка, `?` — запрос без ответа; чужие цели/malformed не трогают
+  предыдущий `osc52`; seq растёт на каждый валидный set; сброс по RIS); 8 юнит-тестов.
+* `tadd-proto`: `Osc52ClipDto`, `Frame.osc52`/`frame.osc52_seq` (`#[serde(default)]`) + populate; 2 теста.
+* `tadterm`: `osc52.rs` — свой base64-декодер, дедуп по `osc52_seq` на панель, применение ТОЛЬКО при
+  `TADD_OSC52=1` (пустые байты = очистка, ошибки → баннер, выключено — тишина). Догфуд-фиксы:
+  scroll view перечитывает `snapshot(scrollback=true)` при смене геометрии панели (offset клампится,
+  выделение сбрасывается, view остаётся открыт); фильтр `/` в журнале блоков (`Ctrl+B g`) по подстроке
+  `cmd`/`id` (Esc в фильтре чистит, Enter как раньше); `layout::ensure_pane_visible` — после split/cплита
+  камера центрируется на новом пейне (при zoom ≥ 0.6; overview не трогается; local `Ctrl+B n/d`).
+  7 новых unit-тестов (`tadterm` 131).
+* Скрипты: `scripts/smoke_s8.sh` (`SMOKE_S8 OK` — 3 OSC 52 set'а через `frame.osc52/osc52_seq`:
+  `SGVsbG8=` → `V29ybGQ=` → очистка, регресс smoke_s7), `scripts/e2e_s8.sh` (`E2E_S8 OK`: OSC 52
+  on `1|T1NDNTI=` → буфер `OSC52`, off → буфер остался `OSC52`; refresh scroll view при `pane-resize`;
+  фильтр блоков; pane 1 в кадре после `Ctrl+B n`; регресс s2..s7), `scripts/dogfood_s8.sh`
+  (`DOGFOOD_S8 OK`, 35 с, 16 скриншотов), `shots/s8-*.png` (32 шт.).
+* Доки: `docs/S8.md`, `docs/DOGFOOD.md` (раздел S8), `docs/PARITY.md` (OSC 52 — opt-in ⚠️).
+* Всего 317 тестов (vt 116, tadd 14, proto 5, tadterm 139, mcp 43); `SMOKE_S8 OK`, `E2E_S8 OK`,
+  `DOGFOOD_S8 OK`, `SMOKE_S7 OK`, `MCP TEST OK`.
+
 ## 0.8.0 — S7: mouse reporting в приложения, kitty bit2, VT-паритет раунд 3
 
 * `tadd-vt`: RIS (`reset()`) чистит `title`, `icon_title`, `cwd`; хвостовой пустой SGR-параметр

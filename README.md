@@ -6,8 +6,8 @@
 
 **A terminal daemon and infinite-canvas client: panes live on a 2D world, sessions behave like tmux on max, and AI agents drive it over MCP.**
 
-[![tests](https://img.shields.io/badge/tests-299%20passing-brightgreen)](#verified-by-running-it)
-[![version](https://img.shields.io/badge/version-0.8.0-orange)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-317%20passing-brightgreen)](#verified-by-running-it)
+[![version](https://img.shields.io/badge/version-0.9.0-orange)](CHANGELOG.md)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
 [![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
@@ -69,6 +69,13 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
   trailing empty SGR parameter is ignored, DECAWM keeps a pending wrap across `?7l/?7h`, REP clamp and
   DA1 `?62;22c` / DA2 `>1;10;0c` now match xterm/`pkg/vt` (7 more cases of the Blood differential
   turned byte-identical).
+* **Clipboard opt-in & dogfood fixes (S8).** `OSC 52` clipboard sets are captured in `tadd-vt` and
+  carried in every frame (`osc52`, `osc52_seq`); the client applies them **only when
+  `TADD_OSC52=1`** (default off — the safe default is unchanged): own base64 decoder, per-pane seq
+  dedupe, empty data clears the clipboard, `?` queries get no reply. Dogfood fixes: the scroll view
+  re-fetches its snapshot after a pane resize (offset clamped, view stays open), the block journal
+  (`Ctrl+B g`) has a `/` substring filter over `cmd`/`id`, and split (`Ctrl+B n/d`) pans the camera
+  so the new pane stays on screen.
 * **AI-ready by design.** All state is machine-readable over a Unix socket (JSON-RPC): panes,
   geometry, focus, camera, broadcast set, screen snapshots, search, waits, **command blocks**. A
   bundled stdio **MCP server** (`tadd-mcp`, 15 tools) lets any agent inspect, type, run, wait,
@@ -96,6 +103,8 @@ Most terminals give you tabs and a scrollback. `tadd` gives you a **world**:
 | **Reflow (S6)** — long wrapped line at 80 cols | **Reflow** — `pane-resize` to 40 cols: text rewrapped, nothing lost (then back to 100) |
 | ![mouse press](shots/s7-mouse-press.png) | ![shift select](shots/s7-shift-select.png) |
 | **Mouse reporting (S7)** — `cat -v` shows `^[[<0;3;3M` / `m` and `^[[<64;3;3M` from the app's pane | **Shift+drag** — local selection while the app owns the mouse (`y` → `MOUSE-TXT`) |
+| ![osc52](shots/s8-osc52-on.png) | ![blocks filter](shots/s8-blocks-filter.png) |
+| **OSC 52 opt-in (S8)** — `TADD_OSC52=1`: app-set clipboard lands in `xclip`; default off | **Block journal filter** — `Ctrl+B g`, `/` narrows blocks by `cmd`/`id` |
 | ![rig theme](shots/s1-demo-rig.png) | ![rig canvas](shots/s1-canvas-rig.png) |
 | **`--theme rig`** — amber monochrome + scanlines | **Live daemon, rig** — fish, htop, ls, log |
 
@@ -146,6 +155,8 @@ drag-selection works on the live screen (outside scroll view). When the focused 
 mouse (`mouse_mode` != 0), plain drags/clicks/wheel go to the app and **Shift/Alt+drag** is the local
 selection. In search
 overlay: type, `Backspace`, `Enter` (search), `j/k` (select), `Enter` (jump), `Esc` (close).
+In the block journal (`Ctrl+B g`): `/` filters blocks by a substring of `cmd`/`id` (`Esc` in the
+filter clears it, `Esc` outside closes).
 
 **Mouse:** click a pane to focus; drag its title bar to move; drag the right/bottom edge or corner
 to resize; drag empty canvas to pan; wheel pans (3 cells), `Shift`+wheel pans horizontally,
@@ -242,11 +253,11 @@ More in [`crates/tadd-mcp/README.md`](crates/tadd-mcp/README.md).
 
 | Crate | Role | Tests |
 |---|---|---|
-| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8, BCE, HTS/TBC, DECOM, **reflow**, fuzz, RIS/trailing-SGR/REP/DA) | 108 |
-| [`crates/tadd-proto`](crates/tadd-proto) | JSON-RPC v4 wire types (Frame with links/cursor_shape/kitty_flags/mouse_mode, Snapshot, World, Blocks, Search …) + perf test | 3 |
+| [`crates/tadd-vt`](crates/tadd-vt) | VT500 parser + screen cells (SGR/256/truecolor, alt-screen, scroll regions, UTF-8, wide chars, OSC title/cwd/133, DA/DSR, `restore_lines`, OSC 133, SGR 4:x/strike, DECSCUSR, kitty flags, OSC 8, BCE, HTS/TBC, DECOM, **reflow**, fuzz, RIS/trailing-SGR/REP/DA, **OSC 52 capture**) | 116 |
+| [`crates/tadd-proto`](crates/tadd-proto) | JSON-RPC v4 wire types (Frame with links/cursor_shape/kitty_flags/mouse_mode/osc52, Snapshot, World, Blocks, Search …) + perf test | 5 |
 | [`crates/tadd`](crates/tadd) | daemon: multi-pane world, PTY sessions, broadcast fan-out, search, recipes, undelete, stats, persistence, block journal (OSC 133), mode-2026 deferral | 14 |
 | [`crates/taddctl`](crates/taddctl) | CLI client for every RPC method | — |
-| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, block journal/actions, selection+copy (scroll+live), clickable links, cursor shapes, kitty keys (bit0-3), **mouse reporting**, row damage, IME state | 131 |
+| [`crates/tadterm`](crates/tadterm) | winit + softbuffer + ab_glyph CPU canvas renderer, prefix keys, mouse, scroll view, block journal/actions (+ filter), selection+copy (scroll+live), clickable links, cursor shapes, kitty keys (bit0-3), **mouse reporting**, **OSC 52 apply**, scroll refresh, split camera, row damage, IME state | 139 |
 | [`crates/tadd-mcp`](crates/tadd-mcp) | stdio MCP server, 15 tools, snapshot links | 43 |
 
 Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + AI-ready),
@@ -255,14 +266,14 @@ Design docs: [`docs/CONCEPT.md`](docs/CONCEPT.md) (infinite canvas + tmux-max + 
 actions), [`docs/S4.md`](docs/S4.md) (parity + speed), [`docs/S5.md`](docs/S5.md) (links, sync frames, live
 selection), [`docs/S6.md`](docs/S6.md) (reflow, IME, fuzz, budgets, dogfood), [`docs/DOGFOOD.md`](docs/DOGFOOD.md)
 (work-day run with timings and rough edges), [`docs/S7.md`](docs/S7.md) (mouse reporting, kitty bit2,
-VT parity round 3), [`docs/PARITY.md`](docs/PARITY.md) (feature matrix vs
+VT parity round 3), [`docs/S8.md`](docs/S8.md) (OSC 52 opt-in, dogfood fixes), [`docs/PARITY.md`](docs/PARITY.md) (feature matrix vs
 kitty/wezterm/ghostty/tmux),
 [`docs/PERF-TADD.md`](docs/PERF-TADD.md) (measured numbers).
 
 ## Verified by running it
 
 ```bash
-cargo test --workspace        # 299 tests, 0 failed; zero warnings
+cargo test --workspace        # 317 tests, 0 failed; zero warnings
 bash scripts/smoke_s0.sh      # SMOKE OK   — bash session, echo, scrollback, resize, signal, kill
 bash scripts/smoke_apps.sh    # APPS OK    — fish 4.9.3, vim -u NONE, htop
 bash scripts/smoke_s1.sh      # SMOKE_S1 OK — splits, stty size, attention, exit code, stats, persistence
@@ -279,9 +290,12 @@ bash scripts/e2e_s4.sh        # E2E_S4 OK  — live: underline/strike, cursor sh
 bash scripts/e2e_s5.sh        # E2E_S5 OK  — live: clickable OSC 8 (fake opener log), live-screen drag-select + copy
 bash scripts/smoke_s6.sh      # SMOKE_S6 OK — reflow via pane-resize (80→20→80), fuzz_s6, budgets, smoke_s5
 bash scripts/smoke_s7.sh      # SMOKE_S7 OK — ?1000h?1006h -> frame.mouse_mode=9, off -> 0, smoke_s6
+bash scripts/smoke_s8.sh      # SMOKE_S8 OK — OSC 52 set captured in frame.osc52/osc52_seq (3 sets: data changes, clear), smoke_s7
 bash scripts/budget_s6.sh     # BUDGETS OK — frame 0.85 ms, row damage 0.38 ms, canvas 0.92 ms, reflow 4.0 ms
 bash scripts/e2e_s6.sh        # E2E_S6 OK  — live reflow 80→40→100 + IME units + regress s2..s5
 bash scripts/e2e_s7.sh        # E2E_S7 OK  — live: SGR mouse press/release/wheel in cat -v, Shift+drag local select+copy, off-mode restore, regress s2..s6
+bash scripts/e2e_s8.sh        # E2E_S8 OK  — live: OSC 52 on/off clipboard, scroll refresh on resize, block filter, split camera fit, regress s2..s7 (~22 min, run in background)
+bash scripts/dogfood_s8.sh    # DOGFOOD_S8 OK — shorter work-day rerun + OSC 52, 16 screenshots
 bash scripts/dogfood_s6.sh    # DOGFOOD OK — 13-step work-day scenario, 20 screenshots, timings
 bash scripts/perf_latency.sh  # perf numbers: frame/damage render (release), live send-line→wait latency
 ```
@@ -302,7 +316,8 @@ bash scripts/perf_latency.sh  # perf numbers: frame/damage render (release), liv
 | **S5** | Clickable OSC 8 links (`TADD_OPEN_CMD`), mode 2026 frame deferral in the daemon, live-screen drag selection + copy, `taddctl links`, MCP snapshot links | ✅ done (v0.6.0) |
 | **S6** | Reflow on resize (primary screen), basic IME, deterministic fuzz corpus, budget gate, work-day dogfood, selection reset | ✅ done (v0.7.0) |
 | **S7** | Mouse reporting to apps (1000/1002/1003/1006 SGR+legacy), Alt/Shift-drag local select, kitty bit2, VT parity round 3 (RIS/trailing SGR/DECAWM/REP/DA) | ✅ done (v0.8.0) |
-| **S8** | Sixel/kitty graphics, ligatures, live IME with a real input method, OSC 52 opt-in, adapter `tadd-vt → pkg/vt` + key-encoder migration (sanguis-5) | ⏳ next |
+| **S8** | OSC 52 opt-in clipboard (`TADD_OSC52=1`), scroll-view refresh on resize, block journal `/` filter, split camera keeps new pane visible | ✅ done (v0.9.0) |
+| **S9** | Sixel/kitty graphics, ligatures, live IME with a real input method, key-encoder migration to `pkg/vt` (sanguis-5 GO: close 5 semantic cases), Screen-API adapter shim `tadd-vt → pkg/vt` | ⏳ next |
 
 ## Honest limits
 
@@ -320,7 +335,10 @@ clears it freezes its pane's frame events until it exits; selection is a rectang
 primary screen only (alt screen resets/clips on resize), scrollback copies lose OSC 8 links and
 trailing blanks; IME is unit-tested only (no ibus/fcitx here); mouse reporting covers 1000/1002/1003/1006 only
 (no urxvt 1015/UTF-8 1005, wheel left/right and X10 >223px cells clamp); kitty bit2 reports shifted
-ASCII letters only; no ligatures/sixel/kitty graphics; no reflow/IME/sixel/kitty
+ASCII letters only; OSC 52 is opt-in (`TADD_OSC52=1`), targets `c`/`p` collapse to the system
+clipboard, `?` gets no reply, size/UTF-8 not validated; block filter is a substring over `cmd`/`id`
+(no regex); scroll-view refresh triggers on pane geometry change only; no ligatures/sixel/kitty
+graphics; no reflow/IME/sixel/kitty
 graphics/ligatures; `vttest` automation covers the menus listed in `docs/PARITY.md`; MCP calls block
 without a read timeout; Wayland path is untested (X11 verified). Full matrix: [`docs/PARITY.md`](docs/PARITY.md).
 
