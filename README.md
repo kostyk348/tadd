@@ -6,12 +6,12 @@
 
 **A terminal daemon and infinite-canvas client: panes live on a 2D world, sessions behave like tmux on max, and AI agents drive it over MCP.**
 
-[![tests](https://img.shields.io/badge/tests-317%20passing-brightgreen)](#verified-by-running-it)
-[![version](https://img.shields.io/badge/version-0.9.0-orange)](CHANGELOG.md)
-[![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
-[![rust](https://img.shields.io/badge/rust-stable-orange)](Cargo.toml)
-[![platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20X11%20%C2%B7%20Wayland-lightgrey)](#build--run)
-[![mcp](https://img.shields.io/badge/MCP-stdio%20%C2%B7%2015%20tools-ffb000)](#-mcp-for-ai-agents)
+[![tests](docs/badge-tests.svg)](#verified-by-running-it)
+[![version](docs/badge-version.svg)](CHANGELOG.md)
+[![License: MITPA-1.3](docs/badge-license.svg)](LICENSE)
+[![rust](docs/badge-rust.svg)](Cargo.toml)
+[![platform](docs/badge-platform.svg)](#build--run)
+[![mcp](docs/badge-mcp.svg)](#-mcp-for-ai-agents)
 
 <br>
 

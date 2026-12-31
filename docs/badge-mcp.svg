@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 149 28" width="149" height="28" role="img" aria-label="mcp: 15 tools">
+<rect width="149" height="28" rx="6" fill="#0d141c"/>
+<path d="M65 0 L143 0 Q149 0 149 6 L149 22 Q149 28 143 28 L65 28 Z" fill="#ffb347"/>
+<rect x="0.5" y="0.5" width="148" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#ffb347" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M38 6 L16 36 L30 36 L26 58 L48 28 L34 28 Z"/></g></g>
+<text x="43" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">mcp</text>
+<text x="107" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">15 tools</text>
+</svg>

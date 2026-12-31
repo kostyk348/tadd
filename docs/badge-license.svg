@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 189 28" width="189" height="28" role="img" aria-label="license: MITPA-1.3">
+<rect width="189" height="28" rx="6" fill="#0d141c"/>
+<path d="M97 0 L183 0 Q189 0 189 6 L189 22 Q189 28 183 28 L97 28 Z" fill="#ffb347"/>
+<rect x="0.5" y="0.5" width="188" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M32 6 L54 14 L54 32 C 54 46, 44 54, 32 58 C 20 54, 10 46, 10 32 L10 14 Z"/><path d="M22 32 L30 40 L44 24"/></g></g>
+<text x="59" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">license</text>
+<text x="143" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">MITPA-1.3</text>
+</svg>

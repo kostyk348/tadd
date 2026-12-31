@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 296 28" width="296" height="28" role="img" aria-label="platform: Linux · X11 · Wayland">
+<rect width="296" height="28" rx="6" fill="#0d141c"/>
+<path d="M104 0 L290 0 Q296 0 296 6 L296 22 Q296 28 290 28 L104 28 Z" fill="#5fd7ff"/>
+<rect x="0.5" y="0.5" width="295" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M32 6 L56 19 L56 45 L32 58 L8 45 L8 19 Z"/><path d="M8 19 L32 32 L56 19 M32 32 L32 58"/></g></g>
+<text x="63" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">platform</text>
+<text x="200" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">Linux · X11 · Wayland</text>
+</svg>
