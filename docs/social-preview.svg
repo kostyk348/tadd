@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="tadd">
+<title>tadd</title>
+<defs>
+<linearGradient id="sbg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070b10"/><stop offset="0.6" stop-color="#0b1520"/><stop offset="1" stop-color="#0d1a24"/></linearGradient>
+<pattern id="sgrid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0 L0 0 0 40" fill="none" stroke="#1c2a38" stroke-width="1" opacity="0.45"/></pattern>
+<linearGradient id="sfade" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#5fd7ff" stop-opacity="0.85"/><stop offset="1" stop-color="#5fd7ff" stop-opacity="0"/></linearGradient>
+<clipPath id="sclip"><rect width="1280" height="640" rx="20"/></clipPath>
+</defs>
+<g clip-path="url(#sclip)">
+<rect width="1280" height="640" fill="url(#sbg)"/>
+<rect width="1280" height="640" fill="url(#sgrid)"/>
+<rect x="0" y="0" width="10" height="640" fill="#5fd7ff"/>
+<rect x="10" y="634" width="1270" height="3" fill="url(#sfade)"/>
+<path d="M1280 0 L1280 150 L1130 0 Z" fill="#5fd7ff" opacity="0.16"/>
+<rect x="1096" y="104" width="132" height="132" rx="30" fill="#0d141c" stroke="#1c2a38" stroke-width="1.5"/>
+<g transform="translate(1116 124) scale(1.75)"><g fill="none" stroke="#5fd7ff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="11" width="32" height="26" rx="4"/><rect x="24" y="25" width="32" height="28" rx="4" fill="#070b10"/><path d="M31 34 L36 38 L31 42"/><path d="M40 42 H49"/></g></g>
+<text x="72" y="96" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="16" letter-spacing="4" fill="#7d92a3">BLOOD · ZERO DEPS · AGENT TOOLBOX</text>
+<text x="72" y="290" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="96" font-weight="700" fill="#e8f1f2">tadd</text>
+<text x="72" y="356" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="26" fill="#7d92a3">terminal as an infinite canvas of sessions</text>
+<rect x="72" y="410" width="62" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
+<text x="86" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">rust</text>
+<rect x="146" y="410" width="95" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
+<text x="160" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">terminal</text>
+<rect x="253" y="410" width="62" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
+<text x="267" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">tmux</text>
+<rect x="327" y="410" width="53" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
+<text x="341" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">mcp</text>
+<rect x="392" y="410" width="78" height="30" rx="15" fill="#0d141c" stroke="#5fd7ff" stroke-width="1.5"/>
+<text x="406" y="430" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#5fd7ff">canvas</text>
+<text x="72" y="588" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" fill="#7d92a3">github.com/kostyk348/tadd</text>
+<text x="1208" y="588" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" fill="#7d92a3">bsvg v0.7.0</text>
+</g>
+</svg>
