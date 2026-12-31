@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="tadd icon"></p>
+
 <div align="center">
 
 <img src="docs/banner.svg" alt="tadd — terminal as an infinite canvas of sessions" width="100%">
