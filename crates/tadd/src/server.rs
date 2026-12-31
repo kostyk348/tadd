@@ -91,6 +91,9 @@ pub struct BlockEntry {
     pub snapshot_c: Vec<String>,
     /// `Screen::scrollback_len()` at OSC 133;C.
     pub start_sb_len: usize,
+    /// Cursor row at OSC 133;C: rows above it are the old ones that scroll
+    /// into scrollback first, not the command's output.
+    pub c_row: usize,
     /// True once `C` arrived (output capture is armed).
     pub had_c: bool,
 }
@@ -516,21 +519,36 @@ fn scrollback_line_text(line: &[tadd_vt::Cell]) -> String {
 }
 
 /// Capture the block's output at `D`: scrollback lines emitted since `C`
-/// plus non-empty screen lines not present in the `C` snapshot (simple delta).
+/// plus screen rows that are new relative to the `C` snapshot.
+///
+/// When output scrolls the screen, the lines pushed into scrollback are the
+/// *old* top rows of the `C` snapshot, not the command's output: the first
+/// `delta = sb_len - start_sb_len` pushes (capped at the screen height) are
+/// old rows. Output lines that themselves scroll into scrollback come after
+/// those; on screen, row `r` at `D` corresponds to snapshot row `r + delta`,
+/// so a row is new only when that shifted snapshot row differs (or the shift
+/// pushed it off the top).
 fn capture_block_output(entry: &mut BlockEntry, screen: &Screen) {
     let mut lines: Vec<String> = Vec::new();
     if entry.had_c {
         let sb_len = screen.scrollback_len();
         let start = entry.start_sb_len.min(sb_len);
-        for line in &screen.scrollback()[start..] {
-            lines.push(scrollback_line_text(line));
+        let delta = sb_len.saturating_sub(start);
+        let h = screen.rows();
+        let old_pushed = delta.min(entry.c_row.min(h));
+        let sb = screen.scrollback();
+        if start + old_pushed < sb.len() {
+            for line in &sb[start + old_pushed..] {
+                lines.push(scrollback_line_text(line));
+            }
         }
-        for r in 0..screen.rows() {
+        for r in 0..h {
             let t = screen.row_text(r);
             if t.is_empty() {
                 continue;
             }
-            if entry.snapshot_c.iter().any(|s| s == &t) {
+            let orig = r + delta;
+            if orig < h && entry.snapshot_c.get(orig).map(|s| s.as_str()) == Some(t.as_str()) {
                 continue;
             }
             lines.push(t);
@@ -583,6 +601,7 @@ fn open_block(
         output: String::new(),
         snapshot_c: Vec::new(),
         start_sb_len: 0,
+        c_row: 0,
         had_c: false,
     };
     let q = blocks.entry(pane_id).or_insert_with(VecDeque::new);
@@ -677,8 +696,14 @@ fn handle_osc133(
                     if b.info.cmd.is_empty() && !line.is_empty() {
                         b.info.cmd = line;
                     }
+                    if !b.had_c {
+                        // The command starts here: duration measures the run,
+                        // not the idle time the prompt was waiting.
+                        b.info.started_ms = now;
+                    }
                     b.snapshot_c = rows;
                     b.start_sb_len = sb_len;
+                    b.c_row = pane.screen.cursor().0;
                     b.had_c = true;
                 }
             }
@@ -3097,7 +3122,8 @@ mod block_tests {
             assert_eq!(b.info.cmd, "echo HI");
             assert_eq!(b.info.exit_code, Some(0));
             assert_eq!(b.info.ended_ms, Some(1042));
-            assert_eq!(b.info.duration_ms, Some(42));
+            assert_eq!(b.info.started_ms, 1010, "started_ms = C, not the idle prompt");
+            assert_eq!(b.info.duration_ms, Some(32));
             assert!(!b.info.running);
             assert!(b.output.contains("HI"), "output: {:?}", b.output);
             assert_eq!(b.info.output_lines, b.output.lines().count());
@@ -3113,6 +3139,27 @@ mod block_tests {
         assert_eq!(b1.info.ended_ms, Some(2100));
         assert_eq!(b1.info.duration_ms, Some(100));
         assert_eq!(q.back().unwrap().info.id, "p0-b2");
+    }
+
+    #[test]
+    fn osc133_output_capture_ignores_lines_scrolled_off_by_the_command() {
+        let mut p = dummy_pane();
+        let mut blocks: BTreeMap<u32, VecDeque<BlockEntry>> = BTreeMap::new();
+        let mut counters: BTreeMap<u32, u64> = BTreeMap::new();
+        // Old screen content that will be pushed into scrollback by the output.
+        pump(&mut p, &mut blocks, &mut counters, b"old1\r\nold2\r\n$ ", 900);
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;A\x07", 1000);
+        // Enter echo puts the cursor on a fresh row; C fires before the command runs.
+        pump(&mut p, &mut blocks, &mut counters, b"\r\n", 1005);
+        p.committed_cmd = "run".into();
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;C\x07", 1010);
+        pump(&mut p, &mut blocks, &mut counters, b"out1\r\nout2\r\nout3\r\n", 1020);
+        pump(&mut p, &mut blocks, &mut counters, b"\x1b]133;D;0\x07", 1030);
+        let b = blocks[&0].back().unwrap();
+        let lines: Vec<&str> = b.output.lines().collect();
+        assert_eq!(lines, vec!["out1", "out2", "out3"], "output: {:?}", b.output);
+        assert!(!b.output.contains("old1") && !b.output.contains("old2"));
+        assert_eq!(b.info.duration_ms, Some(20));
     }
 
     #[test]
