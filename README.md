@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="tadd icon"></p>
+<p align="center"><img src="assets/icon.svg" width="88" height="88" alt="tadd icon"></p>
 
 <div align="center">
 
